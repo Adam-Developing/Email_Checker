@@ -216,17 +216,58 @@ if (window.top === window.self) {
 
     function buildInterstitial(warning) {
         const box = document.createElement('div');
-        box.className = 'ec-interstitial';
-        box.innerHTML = `
-            <span class="ec-interstitial-icon">!</span>
-            <div class="ec-interstitial-title"></div>
-            <div class="ec-interstitial-body"></div>
-            <div class="ec-interstitial-actions">
-                <button type="button" class="ec-btn-danger" data-ec-action="see-why">See why</button>
-                <button type="button" class="ec-btn-quiet" data-ec-action="show-anyway">Show the email anyway</button>
-            </div>`;
-        box.querySelector('.ec-interstitial-title').textContent = warning.title;
-        box.querySelector('.ec-interstitial-body').textContent = warning.body;
+        const isWarning = warning.variant === 'warning';
+        const isLoginOrCode = isWarning && (!!warning.isLoginOrCode || /login|code|verification|passcode|one-time/i.test((warning.title || '') + ' ' + (warning.category || '')));
+
+        if (isWarning && isLoginOrCode) {
+            // Login or verification code: compact non-intrusive strip (no blur)
+            box.className = 'ec-interstitial ec-interstitial-warning ec-interstitial-login-code';
+            const actionText = 'I requested this';
+            box.innerHTML = `
+                <div class="ec-interstitial-content">
+                    <span class="ec-interstitial-icon" aria-hidden="true">🔑</span>
+                    <div class="ec-interstitial-text">
+                        <span class="ec-interstitial-title"></span>
+                        <span class="ec-interstitial-body"></span>
+                    </div>
+                </div>
+                <div class="ec-interstitial-actions">
+                    <button type="button" class="ec-btn-warning-quiet" data-ec-action="see-why">See why</button>
+                    <button type="button" class="ec-btn-warning-dismiss" data-ec-action="show-anyway" title="${actionText}" aria-label="${actionText}">
+                        <span class="ec-dismiss-label">${actionText}</span>
+                        <span class="ec-dismiss-x" aria-hidden="true">&times;</span>
+                    </button>
+                </div>`;
+            box.querySelector('.ec-interstitial-title').textContent = warning.title;
+            box.querySelector('.ec-interstitial-body').textContent = warning.body;
+        } else if (isWarning) {
+            // Password reset or account activation: prominent centered warning card with email body blur
+            box.className = 'ec-interstitial ec-interstitial-warning';
+            box.innerHTML = `
+                <span class="ec-interstitial-icon">⚠️</span>
+                <div class="ec-interstitial-title"></div>
+                <div class="ec-interstitial-body"></div>
+                <div class="ec-interstitial-actions">
+                    <button type="button" class="ec-btn-warning" data-ec-action="see-why">See why</button>
+                    <button type="button" class="ec-btn-quiet" data-ec-action="show-anyway">I requested this email</button>
+                </div>`;
+            box.querySelector('.ec-interstitial-title').textContent = warning.title;
+            box.querySelector('.ec-interstitial-body').textContent = warning.body;
+        } else {
+            // High-risk scam blocking card (prominent danger card with email body blur)
+            box.className = 'ec-interstitial ec-interstitial-danger';
+            box.innerHTML = `
+                <span class="ec-interstitial-icon">!</span>
+                <div class="ec-interstitial-title"></div>
+                <div class="ec-interstitial-body"></div>
+                <div class="ec-interstitial-actions">
+                    <button type="button" class="ec-btn-danger" data-ec-action="see-why">See why</button>
+                    <button type="button" class="ec-btn-quiet" data-ec-action="show-anyway">Show the email anyway</button>
+                </div>`;
+            box.querySelector('.ec-interstitial-title').textContent = warning.title;
+            box.querySelector('.ec-interstitial-body').textContent = warning.body;
+        }
+
         box.querySelector('[data-ec-action="see-why"]').onclick = (e) => {
             e.stopPropagation();
             openPanel();
@@ -245,8 +286,9 @@ if (window.top === window.self) {
         return box;
     }
 
-    // Keeps the scam warning above a high-risk email, with its body blurred, until dismissed.
-    // Runs on DOM changes too, because Gmail re-renders message bodies.
+    // Keeps the scam warning above a high-risk email, or a requested action banner above message body.
+    // Blurs body for high-risk scam emails, password resets, and account activations.
+    // Never blurs body for login or verification code emails.
     async function ensureInterstitial() {
         if (!currentMessageId) {
             if (document.querySelector('.ec-interstitial, .ec-blurred')) clearInterstitial();
@@ -266,9 +308,19 @@ if (window.top === window.self) {
             box = buildInterstitial(warning);
             parts.body.parentElement.insertBefore(box, parts.body);
         }
-        parts.blurTargets.forEach(el => {
-            if (!el.classList.contains('ec-blurred')) el.classList.add('ec-blur-target', 'ec-blurred');
-        });
+
+        // Blur email body for high-risk danger emails, password resets, and account activations.
+        // NEVER blur for login or verification code emails.
+        const isLoginOrCode = warning.isLoginOrCode || (warning.variant === 'warning' && /login|code|verification|passcode|one-time/i.test((warning.title || '') + ' ' + (warning.category || '')));
+        const shouldBlur = warning.shouldBlur ?? (warning.variant === 'danger' || !isLoginOrCode);
+
+        if (shouldBlur) {
+            parts.blurTargets.forEach(el => {
+                if (!el.classList.contains('ec-blurred')) el.classList.add('ec-blur-target', 'ec-blurred');
+            });
+        } else {
+            parts.blurTargets.forEach(el => el.classList.remove('ec-blurred'));
+        }
     }
 
     async function restoreCachedUI(cached) {

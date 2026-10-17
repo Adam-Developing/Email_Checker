@@ -28,7 +28,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/agnivade/levenshtein"
 	"github.com/jaytaylor/html2text"
 	"github.com/jhillyerd/enmime"
 	"github.com/nyaruka/phonenumbers"
@@ -46,6 +45,7 @@ type EmailData struct {
 	Domain    string
 	Text      string
 	HTML      string
+	Headers   map[string][]string
 }
 
 func newClientWithDefaultHeaders() *http.Client {
@@ -151,11 +151,35 @@ func updateEMLUniversal(outPath string, env *enmime.Envelope, newPlain, newHTML 
 	}
 
 	// --- Step 3: Write the main email headers ---
-	_, _ = fmt.Fprintf(&buf, "From: %s\r\n", env.GetHeader("From"))
-	_, _ = fmt.Fprintf(&buf, "To: %s\r\n", env.GetHeader("To"))
-	_, _ = fmt.Fprintf(&buf, "Subject: %s\r\n", env.GetHeader("Subject"))
-	_, _ = fmt.Fprintf(&buf, "Date: %s\r\n", env.GetHeader("Date"))
+	writtenHeaders := map[string]bool{
+		"from":                      true,
+		"to":                        true,
+		"subject":                   true,
+		"date":                      true,
+		"mime-version":              true,
+		"content-type":              true,
+		"content-transfer-encoding": true,
+	}
+
+	for _, h := range []string{"From", "To", "Subject", "Date"} {
+		val := env.GetHeader(h)
+		if val != "" {
+			_, _ = fmt.Fprintf(&buf, "%s: %s\r\n", h, val)
+		}
+	}
 	_, _ = fmt.Fprintf(&buf, "MIME-Version: 1.0\r\n")
+
+	// Preserve other original headers (Authentication-Results, Received-SPF, DKIM-Signature, etc.)
+	if env.Root != nil && env.Root.Header != nil {
+		for key, vals := range env.Root.Header {
+			if writtenHeaders[strings.ToLower(key)] {
+				continue
+			}
+			for _, val := range vals {
+				_, _ = fmt.Fprintf(&buf, "%s: %s\r\n", key, val)
+			}
+		}
+	}
 
 	// Handle the simple case of a single-part plain text email
 	if !strings.HasPrefix(topLevelContentType, "multipart/") {
@@ -293,10 +317,61 @@ func parseEmail(fileName string, sandboxDir string) (*enmime.Envelope, string, E
 		return nil, "", EmailData{}, fmt.Errorf("read envelope: %w", err)
 	}
 
+	// Fallback if enmime couldn't extract any HTML or plain text (e.g. malformed Content-Transfer-Encoding
+	// such as declaring base64 for raw HTML/text, or broken multipart boundaries)
+	needBodyFallback := strings.TrimSpace(env.HTML) == "" && strings.TrimSpace(env.Text) == ""
+	if !needBodyFallback && strings.TrimSpace(env.HTML) == "" {
+		for _, e := range env.Errors {
+			if strings.Contains(strings.ToLower(e.Error()), "base64") {
+				needBodyFallback = true
+				break
+			}
+		}
+	}
+
+	if needBodyFallback {
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			rawParser := enmime.NewParser(enmime.RawContent(true))
+			if rawEnv, rerr := rawParser.ReadEnvelope(f); rerr == nil {
+				if strings.TrimSpace(rawEnv.HTML) != "" {
+					env.HTML = rawEnv.HTML
+				}
+				if strings.TrimSpace(env.Text) == "" && strings.TrimSpace(rawEnv.Text) != "" {
+					env.Text = rawEnv.Text
+				}
+			}
+		}
+
+		if strings.TrimSpace(env.HTML) == "" && strings.TrimSpace(env.Text) == "" {
+			if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+				if msg, merr := mail.ReadMessage(f); merr == nil {
+					bodyBytes, _ := io.ReadAll(msg.Body)
+					rawBody := string(bodyBytes)
+					if strings.TrimSpace(rawBody) != "" {
+						lowerBody := strings.ToLower(rawBody)
+						if strings.Contains(lowerBody, "<html") || strings.Contains(lowerBody, "<!doctype") || strings.Contains(lowerBody, "<body") {
+							env.HTML = rawBody
+						} else {
+							env.Text = rawBody
+						}
+					}
+				}
+			}
+		}
+	}
+
 	Email.Subject = env.GetHeader("Subject")
 	Email.From = env.GetHeader("From")
 	Email.Text = env.Text
 	Email.HTML = env.HTML
+
+	Email.Headers = make(map[string][]string)
+	if env.Root != nil && env.Root.Header != nil {
+		for k, v := range env.Root.Header {
+			canonicalKey := textproto.CanonicalMIMEHeaderKey(k)
+			Email.Headers[canonicalKey] = append(Email.Headers[canonicalKey], v...)
+		}
+	}
 
 	/* ---------- truncate & clean ---------- */
 	trimmedHTML := cutHTML(Email.HTML)
@@ -327,26 +402,25 @@ func parseEmail(fileName string, sandboxDir string) (*enmime.Envelope, string, E
 	}
 
 	cleanFileName := strings.Replace(fileName, ".eml", "-clean.eml", 1)
-	//var filteredOtherParts []*enmime.Part
-	//for _, p := range env.OtherParts {
-	//	ct, _, _ := mime.ParseMediaType(p.Header.Get("Content-Type"))
-	//	disp, _, _ := mime.ParseMediaType(p.Header.Get("Content-Disposition"))
-	//
-	//	// Keep any part that is NOT plain text, OR has a filename, OR has a disposition.
-	//	if ct != "text/plain" || p.FileName != "" || disp != "" {
-	//		filteredOtherParts = append(filteredOtherParts, p)
-	//	}
-	//}
-	//env.OtherParts = filteredOtherParts // Replace with the filtered list
 	if err := updateEMLUniversal(cleanFileName, env, Email.Text, Email.HTML); err != nil {
 		return nil, "", EmailData{}, fmt.Errorf("rewrite eml: %w", err)
 	}
 	fileName = cleanFileName
 
-	if addr, err := mail.ParseAddress(Email.From); err == nil {
+	rawFrom := Email.From
+	if addr, err := mail.ParseAddress(rawFrom); err == nil {
 		_, Email.subDomain, _ = strings.Cut(strings.ToLower(addr.Address), "@")
+	} else {
+		re := regexp.MustCompile(`[\w.\-+]+@([\w.\-]+)`)
+		if m := re.FindStringSubmatch(rawFrom); len(m) > 1 {
+			Email.subDomain = strings.ToLower(m[1])
+		}
+	}
+	if Email.subDomain != "" {
 		if md, err := publicsuffix.EffectiveTLDPlusOne(Email.subDomain); err == nil {
 			Email.Domain = md
+		} else {
+			Email.Domain = Email.subDomain
 		}
 	}
 
@@ -621,6 +695,111 @@ func convertImageToJPG(inputPath string) error {
 	return nil
 }
 
+// normalizeVisualConfusables normalizes lookalike glyphs and homoglyphs:
+// - Ligatures / multi-char: "rn" -> "m", "vv" -> "w", "cl" -> "d"
+// - Single characters: '1', '!', '|' -> 'l'; '0' -> 'o'
+// - Cyrillic homoglyphs: 'а', 'с', 'е', 'о', 'р', 'ѕ', 'х', 'у', 'і', 'ј', 'ԁ', 'ԛ' -> Latin equivalents
+func normalizeVisualConfusables(s string) string {
+	s = strings.ToLower(s)
+
+	// Step 1: Multi-character visual ligatures
+	s = strings.ReplaceAll(s, "rn", "m")
+	s = strings.ReplaceAll(s, "vv", "w")
+	s = strings.ReplaceAll(s, "cl", "d")
+
+	// Step 2: Single-character visual lookalikes and homoglyphs
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '1', '!', '|':
+			sb.WriteRune('l')
+		case '0':
+			sb.WriteRune('o')
+		// Cyrillic homoglyphs
+		case '\u0430': // Cyrillic 'а'
+			sb.WriteRune('a')
+		case '\u0441': // Cyrillic 'с'
+			sb.WriteRune('c')
+		case '\u0435': // Cyrillic 'е'
+			sb.WriteRune('e')
+		case '\u043e': // Cyrillic 'о'
+			sb.WriteRune('o')
+		case '\u0440': // Cyrillic 'р'
+			sb.WriteRune('p')
+		case '\u0455': // Cyrillic 'ѕ'
+			sb.WriteRune('s')
+		case '\u0445': // Cyrillic 'х'
+			sb.WriteRune('x')
+		case '\u0443': // Cyrillic 'у'
+			sb.WriteRune('y')
+		case '\u0456': // Cyrillic 'і'
+			sb.WriteRune('i')
+		case '\u0458': // Cyrillic 'ј'
+			sb.WriteRune('j')
+		case '\u0501': // Cyrillic 'ԁ'
+			sb.WriteRune('d')
+		case '\u051b': // Cyrillic 'ԛ'
+			sb.WriteRune('q')
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// damerauLevenshteinDistance computes the restricted Damerau-Levenshtein distance
+// (Optimal String Alignment) between two strings, counting adjacent transpositions as 1 edit.
+func damerauLevenshteinDistance(s1, s2 string) int {
+	r1 := []rune(s1)
+	r2 := []rune(s2)
+	len1 := len(r1)
+	len2 := len(r2)
+
+	if len1 == 0 {
+		return len2
+	}
+	if len2 == 0 {
+		return len1
+	}
+
+	d := make([][]int, len1+1)
+	for i := range d {
+		d[i] = make([]int, len2+1)
+		d[i][0] = i
+	}
+	for j := 0; j <= len2; j++ {
+		d[0][j] = j
+	}
+
+	for i := 1; i <= len1; i++ {
+		for j := 1; j <= len2; j++ {
+			cost := 0
+			if r1[i-1] != r2[j-1] {
+				cost = 1
+			}
+
+			minDist := d[i-1][j] + 1
+			if ins := d[i][j-1] + 1; ins < minDist {
+				minDist = ins
+			}
+			if sub := d[i-1][j-1] + cost; sub < minDist {
+				minDist = sub
+			}
+			d[i][j] = minDist
+
+			// Adjacent character transposition
+			if i > 1 && j > 1 && r1[i-1] == r2[j-2] && r1[i-2] == r2[j-1] {
+				if trans := d[i-2][j-2] + 1; trans < d[i][j] {
+					d[i][j] = trans
+				}
+			}
+		}
+	}
+
+	return d[len1][len2]
+}
+
 func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 	// 0 = Phishing
 	// 1 = Safe
@@ -642,6 +821,8 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 	}
 	asciiSLD := strings.Split(eTLD, ".")[0]
 	unicodeSLD, _ := idna.ToUnicode(asciiSLD)
+	normalizedSLD := normalizeVisualConfusables(unicodeSLD)
+	normalizedFull := normalizeVisualConfusables(unicodeFull)
 
 	// --- STEP 2: Allow List & Exact Match ---
 	var exists string
@@ -666,7 +847,7 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 	suspiciousKeywords := []string{"login", "secure", "account", "update", "verify", "signin", "banking", "service"}
 	safeContexts := []string{"review", "reviews", "blog", "news", "forum", "help", "guide", "fan", "community"}
 
-	tokens := strings.FieldsFunc(unicodeFull, func(r rune) bool {
+	tokens := strings.FieldsFunc(normalizedFull, func(r rune) bool {
 		return r == '.' || r == '-' || r == '_' || (r >= '0' && r <= '9')
 	})
 
@@ -696,7 +877,7 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 
 	// Only flag as Phishing if Suspicious KW is present AND Safe Context is NOT.
 	if hasSuspiciousKeyword && !hasSafeContext {
-		rows, err := db.Query("SELECT sld FROM protected_brands WHERE ? LIKE '%' || sld || '%'", unicodeFull)
+		rows, err := db.Query("SELECT sld FROM protected_brands WHERE ? LIKE '%' || sld || '%'", normalizedFull)
 		if err != nil {
 			return 2, "", err
 		}
@@ -709,35 +890,55 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 			brandUni, _ := idna.ToUnicode(brand)
 
 			for _, token := range tokens {
-				if token == brandUni {
-					err := rows.Close()
-					if err != nil {
-						return 0, "", err
+				// Don't match the suspicious keyword itself as the brand name
+				isKw := false
+				for _, kw := range suspiciousKeywords {
+					if token == kw {
+						isKw = true
+						break
 					}
+				}
+				if isKw {
+					continue
+				}
+
+				if token == brandUni {
+					_ = rows.Close()
 					return 0, brand, nil // Phishing: Brand + Suspicious + No Safe Context
 				}
 			}
 		}
-		err = rows.Close()
-		if err != nil {
-			return 0, "", err
-		}
+		_ = rows.Close()
 	}
 
-	// STRATEGY B: Strict Typo Check (SLD Only)
-	// Requirement: Distance <= 1 AND Input is NOT a dictionary word.
+	// STRATEGY B: Strict Typo & Lookalike Check (SLD Only)
+	// Requirement: Distance <= 1 (via Damerau-Levenshtein and Confusable Normalization) AND Input is NOT a dictionary word.
 
 	inputLen := utf8.RuneCountInString(unicodeSLD)
-	rows, err := db.Query("SELECT sld FROM protected_brands WHERE LENGTH(sld) BETWEEN ? AND ?", inputLen-1, inputLen+1)
+	normLen := utf8.RuneCountInString(normalizedSLD)
+	minLen := inputLen - 1
+	if normLen-1 < minLen {
+		minLen = normLen - 1
+	}
+	maxLen := inputLen + 1
+	if normLen+1 > maxLen {
+		maxLen = normLen + 1
+	}
+	if minLen < 1 {
+		minLen = 1
+	}
+
+	rows, err := db.Query("SELECT sld FROM protected_brands WHERE LENGTH(sld) BETWEEN ? AND ?", minLen, maxLen)
 	if err != nil {
 		return 2, "", err
 	}
 	defer func(rows *sql.Rows) {
-		err := rows.Close()
-		if err != nil {
-			log.Printf("warning: closing protected brand rows failed: %v", err)
+		if cerr := rows.Close(); cerr != nil {
+			log.Printf("warning: closing protected brand rows failed: %v", cerr)
 		}
 	}(rows)
+
+	var candidateBrand string
 
 	for rows.Next() {
 		var brand string
@@ -746,17 +947,34 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 		}
 
 		brandUni, _ := idna.ToUnicode(brand)
-		dist := levenshtein.ComputeDistance(unicodeSLD, brandUni)
 
-		if dist == 1 {
-			// SAFETY CHECK: Dictionary Guard
+		distRaw := damerauLevenshteinDistance(unicodeSLD, brandUni)
+		distNorm := damerauLevenshteinDistance(normalizedSLD, brandUni)
+
+		minDist := distRaw
+		if distNorm < minDist {
+			minDist = distNorm
+		}
+
+		if minDist == 0 {
+			// Immediate exact match on visual clone (e.g. paypa1, arnazon, g00gle)
 			var isDictionaryWord string
 			err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
-
 			if err == sql.ErrNoRows {
-				return 0, brand, nil // Phishing (Typo and not a real word)
+				return 0, brand, nil
+			}
+		} else if minDist == 1 && candidateBrand == "" {
+			// Typo or transposition (e.g. amzaon)
+			var isDictionaryWord string
+			err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
+			if err == sql.ErrNoRows {
+				candidateBrand = brand
 			}
 		}
+	}
+
+	if candidateBrand != "" {
+		return 0, candidateBrand, nil
 	}
 
 	return 2, asciiInput, nil
@@ -852,9 +1070,9 @@ func whoTheyAre(initial bool, fileName string, sandboxDir string, Email EmailDat
 				"summaryOfEmail":    {Type: genai.TypeString, Description: "One short sentence summarizing the sender request"},
 				"actionRequired":    {Type: genai.TypeBoolean, Description: "Whether an action is requested from recipient"},
 				"action":            {Type: genai.TypeString, Description: "Brief description of the requested action"},
-				"realistic":         {Type: genai.TypeBoolean, Description: "Whether wording, tone, and presentation appear authentic"},
-				"realisticReason":   {Type: genai.TypeString, Description: "Very short, concise reason (under 15 words) explaining why wording or branding is authentic or suspicious in plain, simple language"},
-				"overallAssessment": {Type: genai.TypeString, Description: "General, short and concise evaluation (under 15 words) for the whole email from a safety perspective, not focusing on any single category"},
+				"realistic":         {Type: genai.TypeBoolean, Description: "Whether wording, tone, and presentation appear authentic. Do NOT mark false simply because links point to third-party services, auth providers (e.g., Supabase, Firebase, Auth0), redirects, or click tracking."},
+				"realisticReason":   {Type: genai.TypeString, Description: "Very short, concise reason (under 15 words) explaining why wording or branding is authentic or suspicious in plain, simple language. Never flag third-party auth, redirects, subdomains, or tracking links as suspicious."},
+				"overallAssessment": {Type: genai.TypeString, Description: "General, short and concise evaluation (under 15 words) for the whole email from a safety perspective, not focusing on any single category. Do not treat third-party auth or redirect links as suspicious."},
 			},
 			PropertyOrdering: []string{
 				"organizationFound", "organizationName", "summaryOfEmail",
@@ -864,11 +1082,12 @@ func whoTheyAre(initial bool, fileName string, sandboxDir string, Email EmailDat
 		SystemInstruction: genai.NewContentFromText(
 			"You are an email security analyser that extracts structured information from emails. "+
 				"You must evaluate emails as a human would see them. "+
-				"CRITICAL WRITING STYLE RULES: "+
+				"CRITICAL RULES: "+
 				"1. Use simple, direct, unambiguous language that any non-technical user can easily understand. Avoid vague phrasing or overly formal jargon. "+
 				"2. Provide very short and concise reasoning (under 15 words per field). Never write long, complex, or rambling sentences. "+
 				"3. For realisticReason: State clearly and concisely in one short sentence (under 15 words) why the wording, tone, or branding is authentic or suspicious (e.g. 'Generic message sent from a personal account with no company signature'). "+
-				"4. For overallAssessment: Generate a general, short and concise evaluation (under 15 words) for the whole email, rather than focusing on any specific single category (e.g. 'Unverified email asking for account actions with no sender identity' or 'Legitimate order confirmation with authentic sender details'). "+
+				"4. THIRD-PARTY SERVICES & REDIRECTS: Do NOT penalize or mark an email as suspicious or unrealistic simply because links route to third-party services, backend auth providers (e.g. Supabase, Firebase, Auth0, Cognito, Okta), subdomains, or tracking/redirect services. Many legitimate companies use external services for redirects, link tracking, and account management. It does not pose risk or evidence of a scam. Base realism strictly on tone, presentation, and whether the text uses deceptive urgency, manipulation, or fake threats. "+
+				"5. For overallAssessment: Generate a general, short and concise evaluation (under 15 words) for the whole email, rather than focusing on any specific single category (e.g. 'Unverified email asking for account actions with no sender identity' or 'Legitimate order confirmation with authentic sender details'). "+
 				"Output ONLY valid JSON matching the schema.",
 			"system",
 		),
@@ -885,7 +1104,101 @@ func whoTheyAre(initial bool, fileName string, sandboxDir string, Email EmailDat
 		return EmailAnalysis{}, fmt.Errorf("parse AI json: %w", err)
 	}
 
+	normalizeRealismAnalysis(&result)
+
 	return result, nil
+}
+
+// isThirdPartyOrRedirectRealismReason checks if a realism reason or assessment is flagging
+// legitimate third-party services, auth providers, redirects, subdomains, or tracking links
+// rather than genuine phishing, deception, or malware.
+func isThirdPartyOrRedirectRealismReason(reason string) bool {
+	lower := strings.ToLower(reason)
+	if strings.TrimSpace(lower) == "" {
+		return false
+	}
+
+	// Genuine scam/fraud indicators - if any of these are present, do not override
+	genuineScamIndicators := []string{
+		"phish", "impersonat", "blackmail", "extort", "ransom",
+		"malware", "trojan", "virus", "threat", "stolen", "steal",
+		"credential harvest", "harvest credentials", "password theft",
+		"wire transfer", "gift card", "crypto", "bitcoin", "lottery",
+		"inheritance", "fake invoice", "fraudulent invoice",
+		"urgent demand", "account suspension", "account locked",
+	}
+	for _, ind := range genuineScamIndicators {
+		if strings.Contains(lower, ind) {
+			return false
+		}
+	}
+
+	// Known auth, ESP, cloud, and redirect providers
+	providers := []string{
+		"supabase", "firebase", "auth0", "cognito", "okta",
+		"clerk", "stytch", "zendesk", "freshdesk", "salesforce",
+		"hubspot", "sendgrid", "mailchimp", "mailgun", "postmark",
+		"klaviyo", "marketo", "intercom", "clickmeter", "bitly",
+		"tinyurl", "branch.io", "appsflyer", "adjust.com",
+	}
+	for _, p := range providers {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+
+	// Phrases referencing third-party services, subdomains, redirects, tracking, or link destination mismatches
+	phrases := []string{
+		"third-party", "third party", "external service", "external provider",
+		"external auth", "external host", "external platform", "external site",
+		"external domain", "external url", "external link", "different domain",
+		"another domain", "separate domain", "other domain", "different service",
+		"another service", "other service", "redirect", "redirects",
+		"redirecting", "redirection", "subdomain", "sub-domain", "tracking link",
+		"tracked link", "click tracking", "link tracking", "click tracker",
+		"link tracker", "click log", "link log", "click logging", "link logging",
+		"link destination", "url destination", "destination domain",
+		"link goes to", "links go to", "link points to", "links point to",
+		"link leads to", "links lead to", "link directs to", "links direct to",
+		"link routes to", "links route to", "link doesn't match", "link does not match",
+		"links don't match", "links do not match", "mismatched link", "mismatched url",
+		"mismatched domain", "hosted on", "hosted by",
+	}
+	for _, phr := range phrases {
+		if strings.Contains(lower, phr) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// normalizeRealismAnalysis ensures that emails are not penalized for using standard
+// third-party authentication services, redirects, subdomains, or tracking links.
+func normalizeRealismAnalysis(analysis *EmailAnalysis) {
+	if analysis == nil {
+		return
+	}
+
+	reasonTriggered := isThirdPartyOrRedirectRealismReason(analysis.RealisticReason)
+	assessmentTriggered := isThirdPartyOrRedirectRealismReason(analysis.OverallAssessment)
+
+	if !analysis.Realistic && (reasonTriggered || assessmentTriggered) {
+		log.Printf("normalizeRealismAnalysis: overriding realistic=false due to third-party/redirect flag: reason=%q assessment=%q",
+			analysis.RealisticReason, analysis.OverallAssessment)
+		analysis.Realistic = true
+		analysis.RealisticReason = "Wording, branding, and presentation appear authentic."
+		if assessmentTriggered {
+			analysis.OverallAssessment = "Legitimate presentation with standard external service links."
+		}
+	} else if analysis.Realistic {
+		if reasonTriggered {
+			analysis.RealisticReason = "Wording, branding, and presentation appear authentic."
+		}
+		if assessmentTriggered {
+			analysis.OverallAssessment = "Legitimate presentation with standard external service links."
+		}
+	}
 }
 
 func verifyCompany(db *sql.DB, whoTheyAreResult EmailAnalysis, countryCode string, Email EmailData) (bool, error) {
@@ -1163,6 +1476,8 @@ func getFinalURL(ctx context.Context, start string) (string, error) {
 	return start, nil
 }
 
+// Check URLs using URLScan.io API
+// Deprecated: Use checkURLsVTotal instead as VT has better and more accurate results
 func checkURLs(ctx context.Context, u string, bypassCache bool) (*Verdict, error) {
 
 	if URLScanAPIKey == "" {
@@ -1712,6 +2027,9 @@ func checkDomainVTotal(ctx context.Context, domain string) (*Verdict, *DomainVTS
 }
 
 func checkURLsVTotal(ctx context.Context, u string, bypassCacheOpt ...bool) (*Verdict, error) {
+	if !isScannableURL(u) {
+		return nil, fmt.Errorf("invalid or non-web URL scheme: %s", u)
+	}
 	if VTotalAPIKey == "" {
 		return nil, fmt.Errorf("VTotal_API_KEY not set")
 	}
@@ -2116,7 +2434,7 @@ func checkURLsVTotal(ctx context.Context, u string, bypassCacheOpt ...bool) (*Ve
 
 // In main.go (can be a new function)
 
-func analyseForExecutables(env *enmime.Envelope) (found bool, message string) {
+func analyseForExecutables(env *enmime.Envelope) (found bool, message string, total int) {
 	dangerousExtensions := map[string]struct{}{
 		".mobileconfig": {},
 		".exe":          {},
@@ -2128,16 +2446,49 @@ func analyseForExecutables(env *enmime.Envelope) (found bool, message string) {
 	}
 
 	allAttachments := append(env.Attachments, env.OtherParts...)
+	total = len(allAttachments)
+	if total == 0 {
+		return false, "No attachments found in the email.", 0
+	}
 	for _, attachment := range allAttachments {
 		ext := strings.ToLower(filepath.Ext(attachment.FileName))
 		if _, found := dangerousExtensions[ext]; found {
-			// Find the corresponding check from AllChecks
-
 			message = fmt.Sprintf("Found dangerous attachment: %s", attachment.FileName)
-			return true, message
+			return true, message, total
 		}
 	}
-	return false, "No dangerous attachments found."
+	return false, "No dangerous attachments found.", total
+}
+
+func isScannableURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "#" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "mailto:") ||
+		strings.HasPrefix(lower, "tel:") ||
+		strings.HasPrefix(lower, "sms:") ||
+		strings.HasPrefix(lower, "callto:") ||
+		strings.HasPrefix(lower, "javascript:") ||
+		strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "cid:") ||
+		strings.HasPrefix(lower, "#") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "" && parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	if parsed.Scheme == "" {
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "www.") {
+			return false
+		}
+	}
+	return true
 }
 
 type SensitiveKeywordGroup struct {
@@ -2156,11 +2507,11 @@ var SensitiveKeywordGroups = []SensitiveKeywordGroup{
 	},
 	{
 		Category: "password reset",
-		Keywords: []string{"reset password", "password reset", "reset-password", "password-reset", "change password", "change-password", "recover account", "unlock"},
+		Keywords: []string{"reset password", "password reset", "reset-password", "password-reset", "change password", "change-password", "forgot password", "forgot-password", "recover account", "unlock"},
 	},
 	{
 		Category: "one-time login",
-		Keywords: []string{"magic link", "instant login", "auto-login", "one-time", "magic-link"},
+		Keywords: []string{"magic link", "instant login", "auto-login", "one-time", "magic-link", "verification code", "security code", "passcode"},
 	},
 	{
 		Category: "unsubscribe",
@@ -2248,4 +2599,327 @@ func extractLinksFromHTML(htmlStr string) []LinkData {
 	}
 	f(doc)
 	return links
+}
+
+func lookupTXTWithTimeout(host string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return net.DefaultResolver.LookupTXT(ctx, host)
+}
+
+func getHeaderValues(emailHeaders map[string][]string, env *enmime.Envelope, name string) []string {
+	var results []string
+	canonical := textproto.CanonicalMIMEHeaderKey(name)
+	if emailHeaders != nil {
+		if vals, ok := emailHeaders[canonical]; ok {
+			results = append(results, vals...)
+		} else {
+			for k, v := range emailHeaders {
+				if strings.EqualFold(k, name) {
+					results = append(results, v...)
+				}
+			}
+		}
+	}
+	if len(results) == 0 && env != nil && env.Root != nil && env.Root.Header != nil {
+		for k, v := range env.Root.Header {
+			if strings.EqualFold(k, name) {
+				results = append(results, v...)
+			}
+		}
+	}
+	return results
+}
+
+func analyzeEmailSpoofing(env *enmime.Envelope, Email EmailData) EmailSpoofAnalysisResult {
+	domain := Email.Domain
+	if domain == "" {
+		domain = Email.subDomain
+	}
+
+	arHeaders := getHeaderValues(Email.Headers, env, "Authentication-Results")
+	arcHeaders := getHeaderValues(Email.Headers, env, "ARC-Authentication-Results")
+	recSPFHeaders := getHeaderValues(Email.Headers, env, "Received-SPF")
+	dkimSigHeaders := getHeaderValues(Email.Headers, env, "DKIM-Signature")
+	hasDKIMSignature := len(dkimSigHeaders) > 0
+
+	reSPF := regexp.MustCompile(`(?i)\bspf\s*=\s*([a-z]+)`)
+	reDKIM := regexp.MustCompile(`(?i)\bdkim\s*=\s*([a-z]+)`)
+	reDMARC := regexp.MustCompile(`(?i)\bdmarc\s*=\s*([a-z]+)`)
+	reCompAuth := regexp.MustCompile(`(?i)\bcompauth\s*=\s*([a-z]+)`)
+	reRecSPF := regexp.MustCompile(`(?i)\b(pass|fail|softfail|neutral|none|permerror|temperror)\b`)
+
+	var (
+		spfStatus      string
+		dkimStatus     string
+		dmarcStatus    string
+		compAuthStatus string
+		authenticMTA   string
+	)
+
+	allAuthHeaders := append(arHeaders, arcHeaders...)
+	for _, ar := range allAuthHeaders {
+		clean := strings.ReplaceAll(strings.ReplaceAll(ar, "\r\n", " "), "\n", " ")
+		parts := strings.SplitN(clean, ";", 2)
+		if authenticMTA == "" && len(parts) > 0 {
+			mtaCandidate := strings.TrimSpace(parts[0])
+			if !strings.Contains(mtaCandidate, "=") && mtaCandidate != "" {
+				authenticMTA = mtaCandidate
+			}
+		}
+		if m := reSPF.FindStringSubmatch(clean); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if spfStatus == "" || spfStatus == "none" || spfStatus == "neutral" || val == "fail" {
+				spfStatus = val
+			}
+		}
+		if m := reDKIM.FindStringSubmatch(clean); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if dkimStatus == "" || dkimStatus == "none" || dkimStatus == "neutral" || val == "fail" {
+				dkimStatus = val
+			}
+		}
+		if m := reDMARC.FindStringSubmatch(clean); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if dmarcStatus == "" || dmarcStatus == "none" || val == "fail" {
+				dmarcStatus = val
+			}
+		}
+		if m := reCompAuth.FindStringSubmatch(clean); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if compAuthStatus == "" || val == "fail" {
+				compAuthStatus = val
+			}
+		}
+	}
+
+	for _, recSPF := range recSPFHeaders {
+		clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(recSPF, "\r\n", " "), "\n", " "))
+		if m := reRecSPF.FindStringSubmatch(clean); len(m) > 1 {
+			val := strings.ToLower(m[1])
+			if spfStatus == "" || spfStatus == "none" || spfStatus == "neutral" || val == "fail" {
+				spfStatus = val
+			}
+		}
+	}
+
+	var (
+		hasDmarcRecord bool
+		dmarcPolicy    string
+		hasSpfRecord   bool
+	)
+
+	if domain != "" {
+		if txts, err := lookupTXTWithTimeout("_dmarc." + domain); err == nil {
+			for _, txt := range txts {
+				if strings.Contains(strings.ToUpper(txt), "V=DMARC1") {
+					hasDmarcRecord = true
+					reP := regexp.MustCompile(`(?i)\bp\s*=\s*(reject|quarantine|none)`)
+					if pm := reP.FindStringSubmatch(txt); len(pm) > 1 {
+						dmarcPolicy = strings.ToLower(pm[1])
+					}
+					break
+				}
+			}
+		}
+		if txts, err := lookupTXTWithTimeout(domain); err == nil {
+			for _, txt := range txts {
+				if strings.Contains(strings.ToLower(txt), "v=spf1") {
+					hasSpfRecord = true
+					break
+				}
+			}
+		}
+	}
+
+	maxImpact := positiveImpact("EmailSpoofDetection")
+	if maxImpact <= 0 {
+		maxImpact = 20
+	}
+	unverifiedImpact := 10
+
+	var (
+		status      string
+		scoreImpact int
+		message     string
+	)
+
+	isSpoofed := false
+	if dmarcStatus == "fail" {
+		isSpoofed = true
+		message = "Failed DMARC authentication. The domain owner specifies this email is unauthorized."
+	} else if compAuthStatus == "fail" {
+		isSpoofed = true
+		message = "Email provider flagged sender composite authentication as failed (spoofing detected)."
+	} else if spfStatus == "fail" && dkimStatus == "fail" {
+		isSpoofed = true
+		message = "Failed both SPF and DKIM authentication. Sender server is not authorized for this domain."
+	} else if spfStatus == "fail" && (dkimStatus == "none" || dkimStatus == "" && !hasDKIMSignature) {
+		isSpoofed = true
+		message = "Failed SPF authentication. The sending server is not authorized by the sender domain."
+	} else if dkimStatus == "fail" && (spfStatus == "fail" || spfStatus == "softfail" || spfStatus == "none" || spfStatus == "") {
+		isSpoofed = true
+		message = "Failed DKIM verification. The email digital signature did not verify or was altered."
+	} else if spfStatus == "softfail" && dmarcPolicy == "reject" && dkimStatus != "pass" {
+		isSpoofed = true
+		message = "Failed SPF authorization (softfail) on a domain requiring strict DMARC rejection."
+	} else if hasDmarcRecord && dmarcPolicy == "reject" && (spfStatus == "fail" || (spfStatus == "softfail" && dkimStatus != "pass")) {
+		isSpoofed = true
+		message = "Sender domain has strict DMARC protection (p=reject) and message failed authentication."
+	}
+
+	if isSpoofed {
+		status = "Spoofed"
+		scoreImpact = 0
+	} else {
+		isAuthentic := false
+		if dmarcStatus == "pass" || dmarcStatus == "bestguesspass" {
+			isAuthentic = true
+			message = "Passed DMARC, SPF, and DKIM authentication. Sender identity is confirmed authentic."
+		} else if dkimStatus == "pass" && spfStatus == "pass" {
+			isAuthentic = true
+			message = "Passed SPF and DKIM authentication. Sender server and digital signature verified."
+		} else if dkimStatus == "pass" && spfStatus != "fail" && compAuthStatus != "fail" {
+			isAuthentic = true
+			message = "Digital signature verified (DKIM pass). Sender is authenticated."
+		} else if spfStatus == "pass" && dkimStatus != "fail" && dmarcStatus != "fail" && compAuthStatus != "fail" {
+			isAuthentic = true
+			message = "Sending server authorized by domain SPF record (SPF pass). Sender is authenticated."
+		} else if compAuthStatus == "pass" && spfStatus != "fail" && dkimStatus != "fail" {
+			isAuthentic = true
+			message = "Passed email provider composite authentication. Sender is authenticated."
+		}
+
+		if isAuthentic {
+			status = "Authentic"
+			scoreImpact = maxImpact
+		} else {
+			status = "Unverified"
+			scoreImpact = unverifiedImpact
+			if domain != "" && (hasDmarcRecord || hasSpfRecord) {
+				message = fmt.Sprintf("Domain '%s' publishes email security records, but email lacks provider authentication headers.", domain)
+			} else {
+				message = "No email provider authentication headers (SPF/DKIM) found. Sender identity could not be confirmed."
+			}
+		}
+	}
+
+	return EmailSpoofAnalysisResult{
+		Status:         status,
+		Message:        message,
+		ScoreImpact:    scoreImpact,
+		SPF:            spfStatus,
+		DKIM:           dkimStatus,
+		DMARC:          dmarcStatus,
+		CompAuth:       compAuthStatus,
+		DMARCPolicy:    dmarcPolicy,
+		HasSPFRecord:   hasSpfRecord,
+		HasDMARCRecord: hasDmarcRecord,
+		SenderDomain:   domain,
+		AuthenticMTA:   authenticMTA,
+	}
+}
+
+type RequestedActionAnalysisResult struct {
+	IsRequestedAction bool   `json:"isRequestedAction"`
+	Category          string `json:"category,omitempty"`
+	WarningTitle      string `json:"warningTitle,omitempty"`
+	WarningMessage    string `json:"warningMessage,omitempty"`
+}
+
+func isRequestedCategory(cat string) bool {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "password reset", "account activation", "account confirmation", "one-time login", "verification code":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildRequestedActionResult(category string) RequestedActionAnalysisResult {
+	cat := strings.ToLower(strings.TrimSpace(category))
+	var title, msg string
+	switch cat {
+	case "password reset":
+		title = "Password Reset Request"
+		msg = "Password reset emails should only arrive if you requested them. If you did not make this request, someone else may be attempting to access your account or it could be a phishing attempt."
+	case "account activation":
+		title = "Account Activation Request"
+		msg = "Account activation emails should only arrive if you recently registered. If you did not create an account or request this, someone else may be attempting to use your email or it could be a phishing attempt."
+	case "account confirmation":
+		title = "Account Confirmation Request"
+		msg = "Account confirmation emails should only arrive if you recently signed up or updated your account. If you did not make this request, treat this email with caution."
+	case "one-time login", "verification code":
+		title = "Login / Verification Code"
+		msg = "Login and verification codes should only arrive if you are actively attempting to sign in. If you did not request this code, do not share or enter it anywhere."
+	default:
+		title = "User-Requested Action"
+		msg = "This email involves an action that typically only arrives when requested. If you did not make this request, be cautious and do not click links or share verification codes."
+	}
+	return RequestedActionAnalysisResult{
+		IsRequestedAction: true,
+		Category:          cat,
+		WarningTitle:      title,
+		WarningMessage:    msg,
+	}
+}
+
+func analyzeRequestedAction(Email EmailData) RequestedActionAnalysisResult {
+	// 1. Check extracted links from HTML
+	if strings.TrimSpace(Email.HTML) != "" {
+		htmlLinks := extractLinksFromHTML(Email.HTML)
+		for _, l := range htmlLinks {
+			decodedURL := html.UnescapeString(strings.TrimSpace(l.URL))
+			if isSens, cat := checkSensitiveURL(decodedURL, l.Text); isSens {
+				if isRequestedCategory(cat) {
+					return buildRequestedActionResult(cat)
+				}
+			}
+		}
+	}
+
+	// 2. Check plain text links
+	if strings.TrimSpace(Email.Text) != "" {
+		textLinks := getURL(Email.Text)
+		for _, u := range textLinks {
+			decodedURL := html.UnescapeString(strings.TrimSpace(u))
+			if isSens, cat := checkSensitiveURL(decodedURL, ""); isSens {
+				if isRequestedCategory(cat) {
+					return buildRequestedActionResult(cat)
+				}
+			}
+		}
+	}
+
+	// 3. Check Subject and content text for requested actions
+	content := strings.ToLower(Email.Subject + "\n" + Email.Text)
+	subjectLower := strings.ToLower(Email.Subject)
+
+	// Password reset patterns
+	rePasswordReset := regexp.MustCompile(`(?i)\b(reset\s*(your\s*)?password|password\s*reset|change\s*(your\s*)?password|forgot\s*(your\s*)?password|password\s*recovery|recover\s*(your\s*)?account|unlock\s*(your\s*)?account|temporary\s*password)\b`)
+	if rePasswordReset.MatchString(subjectLower) || rePasswordReset.MatchString(content) {
+		return buildRequestedActionResult("password reset")
+	}
+
+	// Account activation patterns
+	reAccountActivation := regexp.MustCompile(`(?i)\b(activate\s*(your\s*)?account|account\s*activation|activate\s*(your\s*)?registration)\b`)
+	if reAccountActivation.MatchString(subjectLower) || reAccountActivation.MatchString(content) {
+		return buildRequestedActionResult("account activation")
+	}
+
+	// Account confirmation / email verification patterns
+	reAccountConfirmation := regexp.MustCompile(`(?i)\b(confirm\s*(your\s*)?(email|account)|verify\s*(your\s*)?(email|account)|email\s*verification|account\s*verification|confirm\s*registration|complete\s*(your\s*)?registration)\b`)
+	if reAccountConfirmation.MatchString(subjectLower) || reAccountConfirmation.MatchString(content) {
+		return buildRequestedActionResult("account confirmation")
+	}
+
+	// One-time login / verification code patterns
+	reVerificationCode := regexp.MustCompile(`(?i)\b(one-time\s*(passcode|password)|verification\s*code|security\s*code|login\s*code|magic\s*link|sign-in\s*code|2fa\s*code|two-factor\s*authentication|access\s*code|single-use\s*code)\b`)
+	if reVerificationCode.MatchString(subjectLower) || reVerificationCode.MatchString(content) {
+		return buildRequestedActionResult("one-time login")
+	}
+
+	return RequestedActionAnalysisResult{
+		IsRequestedAction: false,
+	}
 }

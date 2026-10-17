@@ -19,6 +19,23 @@ export function resetPanelState() {
     userLinksExpanded = null;
 }
 
+export function renderReasonHtml(c) {
+    if (c.diff && (c.diff.text || c.diff.rendered)) {
+        return `
+            <div class="ec-diff-list">
+                <div class="ec-diff-row">
+                    <span class="ec-diff-label">Text analysis:</span>
+                    <span class="ec-diff-val">${escapeHtml(c.diff.text || "None")}</span>
+                </div>
+                <div class="ec-diff-row">
+                    <span class="ec-diff-label">Rendered analysis:</span>
+                    <span class="ec-diff-val">${escapeHtml(c.diff.rendered || "None")}</span>
+                </div>
+            </div>`;
+    }
+    return escapeHtml(c.reason);
+}
+
 export function renderCheckRowsHtml(report) {
     return (report.checks || []).map((c) => {
         if (c.isPending) {
@@ -39,17 +56,15 @@ export function renderCheckRowsHtml(report) {
         let rowClass = "is-lost";
         let pillText = `-${formatPoints(c.lost)} pts`;
         
-        if (c.couldNotRun) {
+        if (c.isServerError) {
+            rowClass = "is-untested";
+            pillText = `+${formatPoints(c.points)} pts`;
+        } else if (c.couldNotRun) {
             rowClass = "is-untested";
             pillText = "Not run";
         } else if (c.isWarning) {
-            if (c.lost === 0) {
-                rowClass = "is-untested";
-                pillText = "Skipped";
-            } else {
-                rowClass = "is-warning";
-                pillText = `-${formatPoints(c.lost)} pts`;
-            }
+            rowClass = "is-warning";
+            pillText = c.pillText || (c.points > 0 ? `+${formatPoints(c.points)} pts` : (c.lost > 0 ? `-${formatPoints(c.lost)} pts` : "Warning"));
         } else if (c.isGained) {
             rowClass = "is-gained";
             pillText = `+${formatPoints(c.points)} pts`;
@@ -61,7 +76,7 @@ export function renderCheckRowsHtml(report) {
                 <span class="ec-point-pill ${rowClass} ${animClass}">${pillText}</span>
                 <div class="ec-point-info">
                     <div class="ec-point-name">${escapeHtml(c.title)}</div>
-                    <div class="ec-point-desc">${escapeHtml(c.reason)}</div>
+                    <div class="ec-point-desc">${renderReasonHtml(c)}</div>
                 </div>
             </div>`;
     }).join("");
@@ -120,10 +135,14 @@ export function renderReportPanel(report) {
         badge: { bg: "#f1f5f9", border: "#cbd5e1" },
     };
 
-    // Action banner for suspicious or high risk (only when checks are complete)
+    // Action banner for any verdict with actionTip (only when checks are complete)
+    const actionBannerClass = report.verdict === "highrisk"
+        ? "ec-action-highrisk"
+        : (report.verdict === "suspicious" ? "ec-action-suspicious" : "ec-action-warning");
+    const actionBannerIcon = report.verdict === "highrisk" ? "🚨" : "⚠️";
     const actionBanner = (!isChecking && report.actionTip) ? `
-        <div class="ec-action-banner ec-action-${report.verdict}">
-            <span class="ec-action-icon">${report.verdict === "highrisk" ? "🚨" : "⚠️"}</span>
+        <div class="ec-action-banner ${actionBannerClass}">
+            <span class="ec-action-icon">${actionBannerIcon}</span>
             <span class="ec-action-text">${escapeHtml(report.actionTip)}</span>
         </div>` : "";
 
@@ -313,13 +332,17 @@ export function updateReportPanel(container, report) {
         // Action banner
         let actionBanner = hero.querySelector('.ec-action-banner');
         if (!isChecking && report.actionTip) {
+            const actionBannerClass = report.verdict === "highrisk"
+                ? "ec-action-highrisk"
+                : (report.verdict === "suspicious" ? "ec-action-suspicious" : "ec-action-warning");
+            const actionBannerIcon = report.verdict === "highrisk" ? "🚨" : "⚠️";
             if (!actionBanner) {
                 actionBanner = document.createElement('div');
                 hero.appendChild(actionBanner);
             }
-            actionBanner.className = `ec-action-banner ec-action-${report.verdict}`;
+            actionBanner.className = `ec-action-banner ${actionBannerClass}`;
             actionBanner.innerHTML = `
-                <span class="ec-action-icon">${report.verdict === "highrisk" ? "🚨" : "⚠️"}</span>
+                <span class="ec-action-icon">${actionBannerIcon}</span>
                 <span class="ec-action-text">${escapeHtml(report.actionTip)}</span>
             `;
         } else if (actionBanner) {
@@ -370,16 +393,22 @@ export function updateReportPanel(container, report) {
                 } else {
                     const isJustCompleted = report.newlyCompletedKeys && report.newlyCompletedKeys.has(c.key);
                     const animClass = isJustCompleted ? " ec-just-completed" : "";
-                    const stateClass = c.couldNotRun ? "is-untested" : (c.isGained ? "is-gained" : "is-lost");
+                    const stateClass = (c.isServerError || c.couldNotRun)
+                        ? "is-untested"
+                        : (c.isWarning ? "is-warning" : (c.isGained ? "is-gained" : "is-lost"));
                     const targetRowClass = `ec-point-row ${stateClass}${animClass}`;
                     if (row.className !== targetRowClass) {
                         row.className = targetRowClass;
                     }
 
                     const pill = row.querySelector('.ec-point-pill');
-                    const pillText = c.couldNotRun
-                        ? "Not run"
-                        : (c.isGained ? `+${formatPoints(c.points)} pts` : `-${formatPoints(c.lost)} pts`);
+                    const pillText = c.isServerError
+                        ? `+${formatPoints(c.points)} pts`
+                        : c.couldNotRun
+                            ? "Not run"
+                            : c.isWarning
+                                ? (c.pillText || (c.points > 0 ? `+${formatPoints(c.points)} pts` : (c.lost > 0 ? `-${formatPoints(c.lost)} pts` : "Warning")))
+                                : (c.isGained ? `+${formatPoints(c.points)} pts` : (c.lost === 0 ? "0 pts" : `-${formatPoints(c.lost)} pts`));
                     const targetPillClass = `ec-point-pill ${stateClass}${animClass}`;
                     if (pill) {
                         if (pill.className !== targetPillClass) pill.className = targetPillClass;
@@ -389,7 +418,10 @@ export function updateReportPanel(container, report) {
                     const nameEl = row.querySelector('.ec-point-name');
                     if (nameEl && nameEl.textContent !== c.title) nameEl.textContent = c.title;
                     const descEl = row.querySelector('.ec-point-desc');
-                    if (descEl && descEl.textContent !== c.reason) descEl.textContent = c.reason;
+                    if (descEl) {
+                        const newHtml = renderReasonHtml(c);
+                        if (descEl.innerHTML !== newHtml) descEl.innerHTML = newHtml;
+                    }
                 }
             });
         }

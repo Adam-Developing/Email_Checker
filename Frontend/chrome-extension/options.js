@@ -3,6 +3,7 @@ const DEFAULT_SETTINGS = {
     analysisMode: 'auto',
     checks: {
         checkDomain: true,
+        checkEmailSpoofing: true,
         checkUrls: true,
         checkAttachments: true,
         checkTextAnalysis: true,
@@ -26,11 +27,13 @@ function showStatus(message, duration = 1500) {
 }
 
 function applyChecks(checks) {
-    document.getElementById('checkDomain').checked = checks.checkDomain;
-    document.getElementById('checkUrls').checked = checks.checkUrls;
-    document.getElementById('checkAttachments').checked = checks.checkAttachments;
-    document.getElementById('checkTextAnalysis').checked = checks.checkTextAnalysis;
-    document.getElementById('checkRenderedAnalysis').checked = checks.checkRenderedAnalysis;
+    document.getElementById('checkDomain').checked = checks.checkDomain !== false;
+    const spoofEl = document.getElementById('checkEmailSpoofing');
+    if (spoofEl) spoofEl.checked = checks.checkEmailSpoofing !== false;
+    document.getElementById('checkUrls').checked = checks.checkUrls !== false;
+    document.getElementById('checkAttachments').checked = checks.checkAttachments !== false;
+    document.getElementById('checkTextAnalysis').checked = checks.checkTextAnalysis !== false;
+    document.getElementById('checkRenderedAnalysis').checked = checks.checkRenderedAnalysis !== false;
 }
 
 function renderAccounts(accountsAuthState) {
@@ -88,6 +91,7 @@ function saveOptions() {
     const selectedMode = modeInput.value;
     const checks = {
         checkDomain: document.getElementById('checkDomain').checked,
+        checkEmailSpoofing: document.getElementById('checkEmailSpoofing') ? document.getElementById('checkEmailSpoofing').checked : true,
         checkUrls: document.getElementById('checkUrls').checked,
         checkAttachments: document.getElementById('checkAttachments').checked,
         checkTextAnalysis: document.getElementById('checkTextAnalysis').checked,

@@ -45,7 +45,6 @@
             opacity: 0;
             transition: opacity 0.2s ease;
         }
-        #status.visible { opacity: 1; }
 
         /* Cards */
         .card {
@@ -176,6 +175,10 @@
             <label>
                 <input type="checkbox" id="checkDomain">
                 <span class="label-text">Sender Domain Analysis</span>
+            </label>
+            <label>
+                <input type="checkbox" id="checkEmailSpoofing">
+                <span class="label-text">Email Spoof Detection (SPF, DKIM, DMARC)</span>
             </label>
             <label>
                 <input type="checkbox" id="checkUrls">

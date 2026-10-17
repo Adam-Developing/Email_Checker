@@ -63,9 +63,24 @@ type URLAnalysisResult struct {
 	SkippedURLs             []SkippedURL `json:"skippedURLs,omitempty"`
 }
 type ExecutableAnalysisResult struct {
-	Found       bool   `json:"found"`
-	Message     string `json:"message"`
-	ScoreImpact int    `json:"scoreImpact"`
+	Found           bool   `json:"found"`
+	Message         string `json:"message"`
+	ScoreImpact     int    `json:"scoreImpact"`
+	AttachmentCount int    `json:"attachmentCount"`
+}
+type EmailSpoofAnalysisResult struct {
+	Status         string `json:"status"`
+	Message        string `json:"message"`
+	ScoreImpact    int    `json:"scoreImpact"`
+	SPF            string `json:"spf,omitempty"`
+	DKIM           string `json:"dkim,omitempty"`
+	DMARC          string `json:"dmarc,omitempty"`
+	CompAuth       string `json:"compAuth,omitempty"`
+	DMARCPolicy    string `json:"dmarcPolicy,omitempty"`
+	HasSPFRecord   bool   `json:"hasSpfRecord"`
+	HasDMARCRecord bool   `json:"hasDmarcRecord"`
+	SenderDomain   string `json:"senderDomain,omitempty"`
+	AuthenticMTA   string `json:"authenticMta,omitempty"`
 }
 type CompanyIdentificationResult struct {
 	Identified  bool   `json:"identified"`
@@ -106,13 +121,14 @@ type ContentAnalysisResult struct {
 }
 
 type ScoreResult struct {
-	BaseScore          int             `json:"baseScore"`
-	FinalScoreNormal   int             `json:"finalScoreNormal"`
-	FinalScoreRendered int             `json:"finalScoreRendered"`
-	MaxPossibleScore   float64         `json:"maxPossibleScore"`
-	NormalPercentage   float64         `json:"normalPercentage"`
-	RenderedPercentage float64         `json:"renderedPercentage"`
-	EnabledChecks      map[string]bool `json:"enabledChecks,omitempty"`
+	BaseScore          int                            `json:"baseScore"`
+	FinalScoreNormal   int                            `json:"finalScoreNormal"`
+	FinalScoreRendered int                            `json:"finalScoreRendered"`
+	MaxPossibleScore   float64                        `json:"maxPossibleScore"`
+	NormalPercentage   float64                        `json:"normalPercentage"`
+	RenderedPercentage float64                        `json:"renderedPercentage"`
+	EnabledChecks      map[string]bool                `json:"enabledChecks,omitempty"`
+	RequestedAction    *RequestedActionAnalysisResult `json:"requestedAction,omitempty"`
 }
 
 // Struct for streaming individual check results
@@ -148,7 +164,7 @@ func init() {
 	googleSearchCX = os.Getenv("GOOGLE_SEARCH_CX")
 	mainPrompt = os.Getenv("MAIN_PROMPT")
 	if strings.TrimSpace(mainPrompt) == "" {
-		mainPrompt = "Please identify the claimed organization (or UNKNOWN if none), and summarize what the sender wants in one short sentence. Evaluate whether the email looks authentic using plain, simple, and unambiguous language. Keep all reasons very short and concise (under 15 words). Provide realisticReason explaining the presentation and branding, and provide overallAssessment giving a general, short and concise safety evaluation for the whole email (under 15 words), rather than focusing on a single category."
+		mainPrompt = "Please identify the claimed organization (or UNKNOWN if none), and summarize what the sender wants in one short sentence. Evaluate whether the email looks authentic using plain, simple, and unambiguous language. Do not penalize or flag emails for using third-party services, auth providers, or redirect/tracking links (e.g. Supabase, Firebase, Auth0, click trackers), as these are common industry practice. Keep all reasons very short and concise (under 15 words). Provide realisticReason explaining the presentation and branding, and provide overallAssessment giving a general, short and concise safety evaluation for the whole email (under 15 words), rather than focusing on a single category."
 	}
 	URLScanAPIKey = os.Getenv("URLSCAN_API_KEY")
 	VTotalAPIKey = os.Getenv("VTotal_API_KEY")
@@ -430,6 +446,7 @@ func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 
 	enabledChecks := map[string]bool{
 		"checkDomain":           r.URL.Query().Get("checkDomain") != "false",
+		"checkEmailSpoofing":    r.URL.Query().Get("checkEmailSpoofing") != "false",
 		"checkUrls":             r.URL.Query().Get("checkUrls") != "false",
 		"checkAttachments":      r.URL.Query().Get("checkAttachments") != "false",
 		"checkTextAnalysis":     r.URL.Query().Get("checkTextAnalysis") != "false",
@@ -481,6 +498,11 @@ func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 		activeChecks++
 		go performDomainAnalysis(&analysisWg, resultsChan, db, Email.Domain, Email.subDomain, &totalDatabaseReadTimeNanos)
 	}
+	if enabledChecks["checkEmailSpoofing"] {
+		analysisWg.Add(1)
+		activeChecks++
+		go performEmailSpoofAnalysis(&analysisWg, resultsChan, env, Email)
+	}
 	if enabledChecks["checkUrls"] {
 		analysisWg.Add(1)
 		activeChecks++
@@ -506,6 +528,9 @@ func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 		activeChecks++
 		go performRenderedAnalysis(&analysisWg, resultsChan, fileName, env, db, &totalDatabaseReadTimeNanos, sandboxDir, countryCode, Email)
 	}
+	analysisWg.Add(1)
+	activeChecks++
+	go performRequestedActionAnalysis(&analysisWg, resultsChan, Email)
 	if activeChecks == 0 {
 		close(resultsChan)
 	} else {
@@ -670,7 +695,7 @@ func performURLAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, eventChan cha
 	htmlLinks := extractLinksFromHTML(Email.HTML)
 	for _, l := range htmlLinks {
 		decodedURL := html.UnescapeString(strings.TrimSpace(l.URL))
-		if decodedURL == "#" {
+		if !isScannableURL(decodedURL) {
 			continue
 		}
 		if isSens, cat := checkSensitiveURL(decodedURL, l.Text); isSens {
@@ -690,6 +715,9 @@ func performURLAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, eventChan cha
 	textLinks := getURL(Email.Text)
 	for _, u := range textLinks {
 		decodedURL := html.UnescapeString(strings.TrimSpace(u))
+		if !isScannableURL(decodedURL) {
+			continue
+		}
 		if _, alreadySkipped := skippedMap[decodedURL]; alreadySkipped {
 			continue
 		}
@@ -826,6 +854,10 @@ func performURLAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, eventChan cha
 		} else {
 			result.Message = fmt.Sprintf("%d malicious URL(s) were detected.", maliciousURLCount)
 		}
+	} else if len(verdicts) == 0 && len(skippedURLs) == 0 {
+		result.Status = "Clean"
+		result.ScoreImpact = 0
+		result.Message = "No external links found in the email."
 	} else {
 		result.Status = "Clean"
 		result.ScoreImpact = check.Impact
@@ -855,7 +887,7 @@ func performURLAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, eventChan cha
 }
 
 func performExecutableAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, env *enmime.Envelope) {
-	defer wg.Done() // This line is new!
+	defer wg.Done()
 	var check Check
 	for _, c := range AllChecks {
 		if c.Name == "ExecutableFileFound" {
@@ -863,12 +895,28 @@ func performExecutableAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, env *e
 			break
 		}
 	}
-	found, message := analyseForExecutables(env)
-	result := ExecutableAnalysisResult{Found: found, Message: message}
-	if !found {
+	found, message, total := analyseForExecutables(env)
+	result := ExecutableAnalysisResult{
+		Found:           found,
+		Message:         message,
+		AttachmentCount: total,
+	}
+	if !found && total > 0 {
 		result.ScoreImpact = check.Impact
 	}
 	ch <- CheckResult{EventName: "executableAnalysis", Payload: result}
+}
+
+func performEmailSpoofAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, env *enmime.Envelope, Email EmailData) {
+	defer wg.Done()
+	result := analyzeEmailSpoofing(env, Email)
+	ch <- CheckResult{EventName: "emailSpoofAnalysis", Payload: result}
+}
+
+func performRequestedActionAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, Email EmailData) {
+	defer wg.Done()
+	result := analyzeRequestedAction(Email)
+	ch <- CheckResult{EventName: "requestedActionAnalysis", Payload: result}
 }
 
 func performTextAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, fileName string, db *sql.DB, dbTime *int64, sandboxDir string, countryCode string, Email EmailData) (err error) {
@@ -890,12 +938,7 @@ func performTextAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, fileName str
 	phoneNumbers := extractPhoneNumbersFromEmail(Email.Text + "\n" + Email.HTML)
 	result.ContactMethodAnalysis.PhoneNumbers = []PhoneNumbersValidation{}
 	if len(phoneNumbers) == 0 {
-		for _, c := range AllChecks {
-			if c.Name == "CorrectPhoneNumber" {
-				result.ContactMethodAnalysis.ScoreImpact = c.Impact
-				break
-			}
-		}
+		result.ContactMethodAnalysis.ScoreImpact = 0
 	} else {
 		var scoreImpactApplied bool
 		bannedWords := []string{"scam", "fraud", "warning"}
@@ -957,12 +1000,7 @@ func performRenderedAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, fileName
 			phoneNumbers := extractPhoneNumbersFromEmail(renderEmailText)
 			result.ContactMethodAnalysis.PhoneNumbers = []PhoneNumbersValidation{}
 			if len(phoneNumbers) == 0 {
-				for _, c := range AllChecks {
-					if c.Name == "CorrectPhoneNumber" {
-						result.ContactMethodAnalysis.ScoreImpact = c.Impact
-						break
-					}
-				}
+				result.ContactMethodAnalysis.ScoreImpact = 0
 			} else {
 				// (Same phone validation logic as text analysis)
 				var scoreImpactApplied bool
@@ -1002,6 +1040,8 @@ func performRenderedAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, fileName
 
 // Helper function remains the same
 func populateContentAnalysis(result *ContentAnalysisResult, whoResult EmailAnalysis, db *sql.DB, dbTimeNanos *int64, countryCode string, Email EmailData) {
+	normalizeRealismAnalysis(&whoResult)
+
 	result.CompanyIdentification.Identified = whoResult.OrganizationFound
 	result.CompanyIdentification.Name = whoResult.OrganizationName
 	if whoResult.OrganizationFound {
@@ -1089,9 +1129,15 @@ func calculateFinalScores(data map[string]interface{}, maxScore float64) ScoreRe
 	if execData, ok := data["executableAnalysis"].(ExecutableAnalysisResult); ok {
 		baseScore += execData.ScoreImpact
 	}
+	if spoofData, ok := data["emailSpoofAnalysis"].(EmailSpoofAnalysisResult); ok {
+		baseScore += spoofData.ScoreImpact
+	}
 	baseScore += domainData.ScoreImpact // This now uses the context-aware score
 	if urlData, ok := data["urlAnalysis"].(URLAnalysisResult); ok {
 		baseScore += urlData.ScoreImpact
+	}
+	if reqData, ok := data["requestedActionAnalysis"].(RequestedActionAnalysisResult); ok {
+		scores.RequestedAction = &reqData
 	}
 
 	scores.BaseScore = baseScore
@@ -1118,6 +1164,33 @@ func calculateFinalScores(data map[string]interface{}, maxScore float64) ScoreRe
 	scores.FinalScoreNormal = finalScoreNormal
 	scores.FinalScoreRendered = finalScoreRendered
 	maxScoreVal := maxScore
+
+	// If no phone numbers found in content, deduct phone check from max score
+	phoneCount := 0
+	if hasTextData {
+		phoneCount += len(textData.ContactMethodAnalysis.PhoneNumbers)
+	}
+	if hasRenderedData {
+		phoneCount += len(renderedData.ContactMethodAnalysis.PhoneNumbers)
+	}
+	if (hasTextData || hasRenderedData) && phoneCount == 0 {
+		maxScoreVal -= float64(positiveImpact("CorrectPhoneNumber"))
+	}
+
+	// If no URLs found in email, deduct URL check from max score
+	if urlData, ok := data["urlAnalysis"].(URLAnalysisResult); ok {
+		if len(urlData.UrlVerdicts) == 0 && len(urlData.SkippedURLs) == 0 {
+			maxScoreVal -= float64(positiveImpact("MaliciousURLFound"))
+		}
+	}
+
+	// If no attachments found in email, deduct attachments check from max score
+	if execData, ok := data["executableAnalysis"].(ExecutableAnalysisResult); ok {
+		if execData.AttachmentCount == 0 && !execData.Found {
+			maxScoreVal -= float64(positiveImpact("ExecutableFileFound"))
+		}
+	}
+
 	scores.MaxPossibleScore = maxScoreVal
 	if maxScoreVal > 0 {
 		scores.NormalPercentage = (float64(finalScoreNormal) / maxScoreVal) * 100

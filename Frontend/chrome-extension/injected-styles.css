@@ -235,6 +235,182 @@
     font-weight: 600;
 }
 
+/* Warning banner for requested-action email (password reset, account activation) */
+.ec-interstitial.ec-interstitial-warning {
+    border: 2px solid #f5a623;
+    background: #fffaf0;
+}
+
+.ec-interstitial.ec-interstitial-warning .ec-interstitial-icon {
+    background: #f5a623;
+    color: #fff;
+    font-size: 24px;
+}
+
+.ec-interstitial.ec-interstitial-warning .ec-interstitial-title {
+    color: #8a5a07;
+}
+
+.ec-interstitial.ec-interstitial-warning .ec-interstitial-body {
+    color: #714603;
+}
+
+.ec-btn-warning {
+    font-family: inherit;
+    font-size: 14px;
+    padding: 11px 18px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: none;
+    background: #f5a623;
+    color: #fff;
+    font-weight: 700;
+}
+
+.ec-btn-warning:hover {
+    background: #e0941a;
+}
+
+.ec-interstitial.ec-interstitial-warning .ec-btn-quiet {
+    border: 1px solid #e8cba2;
+    background: #fff;
+    color: #8a5a07;
+}
+
+.ec-interstitial.ec-interstitial-warning .ec-btn-quiet:hover {
+    background: #fff8eb;
+}
+
+/* Non-intrusive compact horizontal banner specifically for login or verification code emails */
+.ec-interstitial.ec-interstitial-warning.ec-interstitial-login-code {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 8px 0 12px 0;
+    padding: 7px 12px;
+    border: 1px solid #f0d5a0;
+    border-left: 3px solid #f5a623;
+    border-radius: 8px;
+    background: #fffef8;
+    text-align: left;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-content {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 9px;
+    flex: 1;
+    min-width: 0;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-icon {
+    width: auto;
+    height: auto;
+    border-radius: 0;
+    background: none;
+    font-size: 16px;
+    line-height: 1;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-text {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    line-height: 1.4;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #8a5a07;
+    white-space: nowrap;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-title::after {
+    content: " —";
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-body {
+    font-size: 12px;
+    color: #6d4705;
+    line-height: 1.4;
+    max-width: none;
+}
+
+.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    margin-top: 0;
+}
+
+.ec-btn-warning-quiet {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 5px;
+    border: 1px solid #dfc38d;
+    background: #fff;
+    color: #8a5a07;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all .15s ease;
+}
+
+.ec-btn-warning-quiet:hover {
+    background: #fbf5e8;
+    border-color: #d1b173;
+}
+
+.ec-btn-warning-dismiss {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #8a5a07;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: all .15s ease;
+}
+
+.ec-btn-warning-dismiss:hover {
+    background: #f5ebd3;
+    color: #663f00;
+}
+
+.ec-btn-warning-dismiss .ec-dismiss-x {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+@media (max-width: 640px) {
+    .ec-interstitial.ec-interstitial-warning.ec-interstitial-login-code {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+    }
+    .ec-interstitial.ec-interstitial-warning.ec-interstitial-login-code .ec-interstitial-actions {
+        align-self: flex-end;
+    }
+}
+
 /* Body of a high-risk email, blurred behind the warning until dismissed */
 .ec-blur-target {
     transition: filter .25s ease;
@@ -244,4 +420,38 @@
     filter: blur(6px);
     user-select: none;
     pointer-events: none;
+}
+
+/* --- Diff view when text and rendered analyses disagree --- */
+.ec-diff-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+}
+.ec-diff-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1.4;
+}
+.ec-diff-label {
+    font-weight: 600;
+    color: #475569;
+    flex-shrink: 0;
+}
+.ec-diff-val {
+    color: #334155;
+    word-break: break-word;
+}
+.ec-point-row.is-warning .ec-diff-label {
+    color: #854d0e;
+}
+.ec-point-row.is-lost .ec-diff-label {
+    color: #991b1b;
+}
+.ec-point-row.is-gained .ec-diff-label {
+    color: #166534;
 }

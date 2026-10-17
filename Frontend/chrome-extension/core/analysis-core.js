@@ -6,6 +6,7 @@ import { getCachedAnalysis, saveCachedAnalysis, hashString } from './cache-manag
 
 const DEFAULT_CHECKS = {
     checkDomain: true,
+    checkEmailSpoofing: true,
     checkUrls: true,
     checkAttachments: true,
     checkTextAnalysis: true,
@@ -187,6 +188,10 @@ const eventHandlers = {
         results.domain = payload;
         scheduleLiveUI();
     },
+    'emailSpoofAnalysis': (payload) => {
+        results.emailSpoofing = payload;
+        scheduleLiveUI();
+    },
     'urlScanStarted': (payload) => {
         results.urlTotal = payload.total;
         results.urlsToScan = payload.urls || [];
@@ -201,6 +206,10 @@ const eventHandlers = {
     },
     'urlAnalysis': (payload) => {
         results.urlAnalysis = payload;
+        scheduleLiveUI();
+    },
+    'requestedActionAnalysis': (payload) => {
+        results.requestedAction = payload;
         scheduleLiveUI();
     },
     'executableAnalysis': (payload) => {

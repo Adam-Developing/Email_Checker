@@ -30,6 +30,11 @@ var AllChecks = []Check{
 		Impact:      +12,
 	},
 	{
+		Name:        "EmailSpoofDetection",
+		Description: "Standard email authentication checks (SPF, DKIM, DMARC) verify sender authenticity",
+		Impact:      20,
+	},
+	{
 		Name:        "CompanyIdentified",
 		Description: "NLP (Gemini) successfully identifies claimed company",
 		Impact:      3,
@@ -70,6 +75,9 @@ func MaxScoreFor(enabled map[string]bool) float64 {
 	total := 0
 	if isEnabled(enabled, "checkDomain") {
 		total += maxDomainImpact()
+	}
+	if isEnabled(enabled, "checkEmailSpoofing") {
+		total += positiveImpact("EmailSpoofDetection")
 	}
 	if isEnabled(enabled, "checkUrls") {
 		total += positiveImpact("MaliciousURLFound")
