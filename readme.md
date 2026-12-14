@@ -40,6 +40,8 @@ go run .                    # starts on port 8080
 | `GOOGLE_SEARCH_API_KEY` + `GOOGLE_SEARCH_CX` | [Google Cloud Console](https://console.cloud.google.com/) |
 | `VTotal_API_KEY` | [VirusTotal](https://www.virustotal.com/gui/join-us) |
 
+Optionally set `AI_MODEL` in `.env` to override the Gemini model (defaults to `gemini-2.5-flash-lite`).
+
 A pre-built `wikidata_websites4.db` is included. To regenerate it: `pip install -r requirements.txt` then run `Get Companies.py` and `Convert Database.py`.
 
 ### Chrome Extension
@@ -50,6 +52,26 @@ cp manifest.example.json manifest.json
 ```
 
 Edit `manifest.json` with your Google Cloud OAuth Client ID (type: Chrome Extension, scope: `gmail.readonly`), then load the unpacked extension at `chrome://extensions/`.
+
+### Standalone Website
+
+To test exported `.eml` files immediately without setting up Google OAuth or the Chrome extension, run the local website server (modern browsers block ES Modules loaded directly via `file://`):
+
+- **Windows (Double click or terminal):**
+  ```bat
+  run_website.bat
+  ```
+  *Or in PowerShell:* `.\run_website.ps1`
+- **Python directly (cross-platform):**
+  ```bash
+  python run_website.py
+  ```
+- **Node.js directly:**
+  ```bash
+  node run_website.mjs
+  ```
+
+This starts a local server on `http://127.0.0.1:3000` (serving the `Frontend` directory with CORS and non-cached assets) and automatically opens the website in your browser.
 
 ## Scoring
 

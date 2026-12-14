@@ -153,13 +153,18 @@ func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return h.delegate.RoundTrip(req)
 }
 
+const defaultAIModel = "gemini-2.5-flash-lite"
+
 func init() {
 	setupDependencies()
 	if err := godotenv.Load(); err != nil {
 		log.Printf(".env file not found: %v\n", err)
 	}
 	geminiKey = os.Getenv("GEMINI_API_KEY")
-	aiModel = os.Getenv("AI_MODEL")
+	aiModel = strings.TrimSpace(os.Getenv("AI_MODEL"))
+	if aiModel == "" {
+		aiModel = defaultAIModel
+	}
 	googleSearchAPIKey = os.Getenv("GOOGLE_SEARCH_API_KEY")
 	googleSearchCX = os.Getenv("GOOGLE_SEARCH_CX")
 	mainPrompt = os.Getenv("MAIN_PROMPT")

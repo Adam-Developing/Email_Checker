@@ -19,3 +19,5 @@ script.py
 test_vt.js
 *.patch
 screenshots/
+__pycache__/
+*.pyc

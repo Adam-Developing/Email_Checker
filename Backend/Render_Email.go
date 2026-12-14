@@ -246,6 +246,25 @@ func rewriteHTMLForRendering(env *enmime.Envelope, tempDir string) (string, erro
 	return buf.String(), nil
 }
 
+func resolveTesseractBinary() string {
+	if dir, err := os.Getwd(); err == nil {
+		localExe := filepath.Join(dir, "tesseract.exe")
+		if _, err := os.Stat(localExe); err == nil {
+			return localExe
+		}
+		localBin := filepath.Join(dir, "tesseract")
+		if _, err := os.Stat(localBin); err == nil {
+			return localBin
+		}
+	}
+	for _, name := range []string{"tesseract", "tesseract.exe"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return "tesseract"
+}
+
 // OCRImage executes the Tesseract command-line tool on the given image file
 // and returns the extracted text.
 func OCRImage(fileNameImage string) string {
@@ -253,19 +272,9 @@ func OCRImage(fileNameImage string) string {
 		return ""
 	}
 
-	// Prepare the command to run Tesseract. The "stdout" argument tells
-	// Tesseract to print its output to the console instead of a file.
-	dir, err := os.Getwd()
-	if err != nil {
-		log.Printf("Failed to get current directory: %v", err)
-		return ""
-	}
-
-	// 2. Build the full absolute path to tesseract.exe
-	tesseractPath := filepath.Join(dir, "tesseract.exe")
-
-	// 3. Use the absolute path in the command
+	tesseractPath := resolveTesseractBinary()
 	cmd := exec.Command(tesseractPath, fileNameImage, "stdout")
+	cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
 
 	// Run the command and capture the combined standard output and standard error.
 	output, err := cmd.CombinedOutput()
