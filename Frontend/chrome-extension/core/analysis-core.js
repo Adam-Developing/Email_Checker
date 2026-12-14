@@ -285,7 +285,7 @@ function showVerdict() {
     report.newlyCompletedKeys = newlyCompleted;
 
     const container = activeContainerId ? document.getElementById(activeContainerId) : null;
-    let html;
+    let html = "";
     if (container) {
         if (report.verdict) {
             updateReportPanel(container, report);

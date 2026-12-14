@@ -10,18 +10,21 @@ import (
 )
 
 func setupDependencies() {
-	dependencies := map[string]string{
-		"tesseract": "tesseract-ocr",
-		"magick":    "imagemagick",
+	dependencies := []struct {
+		cmds []string
+		pkg  string
+	}{
+		{[]string{"tesseract"}, "tesseract-ocr"},
+		{[]string{"magick", "convert"}, "imagemagick"},
 	}
 
-	for cmd, pkg := range dependencies {
-		if !commandExists(cmd) {
-			msg := fmt.Sprintf("Missing dependency '%s' (%s). Would you like to install it?", cmd, pkg)
+	for _, dep := range dependencies {
+		if !commandExists(dep.cmds...) {
+			msg := fmt.Sprintf("Missing dependency '%s' (%s). Would you like to install it?", dep.cmds[0], dep.pkg)
 			if askForConfirmation(msg) {
-				installLinuxPackage(pkg)
+				installLinuxPackage(dep.pkg)
 			} else {
-				log.Printf("Skipping installation of %s. Some features may not work.", pkg)
+				log.Printf("Skipping installation of %s. Some features may not work.", dep.pkg)
 			}
 		}
 	}

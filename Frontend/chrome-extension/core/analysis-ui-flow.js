@@ -1,10 +1,18 @@
 import { initializeUI, streamAnalysis, showAnalysisError } from './analysis-core.js';
 
 export async function handleAnalysisFlow(getEmlDataPromise, settings, uiElements, hideInitialUI, sessionId, abortController) {
-    const { statusElement, spinnerElement, resultsContainer, statusContainer } = uiElements;
+    // If settings is actually uiElements (legacy 3-argument call)
+    if (settings && (settings.statusElement !== undefined || settings.resultsContainer !== undefined || typeof uiElements === 'function')) {
+        abortController = sessionId;
+        sessionId = hideInitialUI;
+        hideInitialUI = uiElements;
+        uiElements = settings;
+        settings = {};
+    }
+    const { statusElement, spinnerElement, resultsContainer, statusContainer } = uiElements || {};
     try {
         // 1. Set up the initial UI for analysis
-        hideInitialUI();
+        if (typeof hideInitialUI === "function") hideInitialUI();
         if (statusContainer) statusContainer.style.display = "flex";
         if (statusElement) statusElement.innerText = "Starting analysis…";
         const effectiveSettings = settings || {};

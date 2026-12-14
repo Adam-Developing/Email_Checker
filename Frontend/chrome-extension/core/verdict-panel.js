@@ -84,6 +84,7 @@ export function renderCheckRowsHtml(report) {
 
 export function renderUrlsHtml(report) {
     if (!report.urlsOn || !report.urls || report.urls.length === 0) return "";
+    const isChecking = !!report.isChecking;
     const items = report.urls.map((u) => {
         const isPending = u.kind === "pending";
         const isMal = u.kind === "malicious";

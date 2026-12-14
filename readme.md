@@ -11,6 +11,7 @@ A Python & Go backend + Chrome extension that analyses emails for phishing, impe
 1. The Chrome extension grabs the raw email from Gmail and POSTs it (base64-encoded) to the backend.
 2. The backend runs several checks in parallel:
    - **Domain analysis** — checks sender domain against a SQLite/Wikidata database of known companies
+   - **Email spoofing analysis** — verifies `SPF`, `DKIM`, `DMARC`, and `CompAuth` authentication headers
    - **URL scanning** — follows redirects and submits URLs to VirusTotal
    - **Attachment analysis** — flags dangerous extensions (`.exe`, `.sh`, `.bat`, etc.)
    - **Text analysis** — sends raw content to Gemini AI
@@ -21,7 +22,7 @@ A Python & Go backend + Chrome extension that analyses emails for phishing, impe
 
 ### System Dependencies
 
-Requires **Tesseract OCR**, **ImageMagick**, **Google Chrome**, and **Go 1.24+** on your PATH.
+Requires **Tesseract OCR**, **ImageMagick**, **Google Chrome**, and **Go 1.25+** on your PATH.
 
 ### Backend
 
@@ -83,8 +84,9 @@ This starts a local server on `http://127.0.0.1:3000` (serving the `Frontend` di
 | Check | Points |
 |-------|--------|
 | Domain exact match | +30 |
-| Company verified via search | +20 |
 | Realism check passed | +25 |
+| Email spoofing check (SPF/DKIM/DMARC) | +20 |
+| Company verified via search | +20 |
 | No malicious URLs | +10 |
 | Domain unknown (no look-alikes) | +17 |
 | Free mail provider | +12 |
@@ -96,9 +98,9 @@ This starts a local server on `http://127.0.0.1:3000` (serving the `Frontend` di
 
 ## API
 
-`POST /process-eml-stream` — body is a base64-encoded `.eml` file. Returns an SSE stream of events: `maxScore`, `domainAnalysis`, `urlScanResult`, `urlAnalysis`, `executableAnalysis`, `textAnalysis`, `renderedAnalysis`, `finalScores`.
+`POST /process-eml-stream` — body is a base64-encoded `.eml` file. Returns an SSE stream of events: `maxScore`, `domainAnalysis`, `emailSpoofAnalysis`, `requestedActionAnalysis`, `urlScanStarted`, `urlScanResult`, `urlAnalysis`, `executableAnalysis`, `textAnalysis`, `renderedAnalysis`, `finalScores`.
 
-Optional query params to toggle checks: `checkDomain`, `checkUrls`, `checkAttachments`, `checkTextAnalysis`, `checkRenderedAnalysis` (all default `true`).
+Optional query params to toggle checks: `checkDomain`, `checkEmailSpoofing`, `checkUrls`, `checkAttachments`, `checkTextAnalysis`, `checkRenderedAnalysis` (all default `true`).
 
 ## License
 

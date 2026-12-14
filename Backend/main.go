@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,7 +174,8 @@ func init() {
 	}
 	URLScanAPIKey = os.Getenv("URLSCAN_API_KEY")
 	VTotalAPIKey = os.Getenv("VTotal_API_KEY")
-	isURLScanEnabled = os.Getenv("URLSCAN_ENABLED") == "TRUE"
+	// Enabled by default; set URLSCAN_ENABLED=FALSE in .env to disable URL scanning.
+	isURLScanEnabled = !strings.EqualFold(strings.TrimSpace(os.Getenv("URLSCAN_ENABLED")), "FALSE")
 }
 
 func askForConfirmation(question string) bool {
@@ -359,15 +361,19 @@ func verifyStartupRequirements() error {
 		{googleSearchAPIKey, "GOOGLE_SEARCH_API_KEY", "Google Custom Search"},
 		{googleSearchCX, "GOOGLE_SEARCH_CX", "Google Custom Search CX"},
 		{mainPrompt, "MAIN_PROMPT", "AI prompt instructions"},
-		{VTotalAPIKey, "VTotal_API_KEY", "VirusTotal URL scanning"},
 	}
 	for _, envVar := range requiredEnv {
 		if strings.TrimSpace(envVar.value) == "" {
 			issues = append(issues, fmt.Sprintf("environment variable %s is not set (%s)", envVar.name, envVar.reason))
 		}
 	}
-	if isURLScanEnabled && strings.TrimSpace(URLScanAPIKey) == "" {
-		issues = append(issues, "environment variable URLSCAN_API_KEY is not set but URLSCAN_ENABLED is TRUE")
+	if isURLScanEnabled && strings.TrimSpace(VTotalAPIKey) == "" {
+		issues = append(issues, "environment variable VTotal_API_KEY is not set (required when URLSCAN_ENABLED is TRUE)")
+	}
+
+	magickAliases := []string{"magick.exe"}
+	if runtime.GOOS != "windows" {
+		magickAliases = append(magickAliases, "convert")
 	}
 
 	requiredBinaries := []struct {
@@ -376,7 +382,7 @@ func verifyStartupRequirements() error {
 		reason string
 	}{
 		{"tesseract", []string{"tesseract.exe"}, "Tesseract OCR"},
-		{"magick", []string{"magick.exe"}, "ImageMagick"},
+		{"magick", magickAliases, "ImageMagick"},
 		//{"chrome", []string{"google-chrome", "chromium", "msedge", "chrome.exe", "msedge.exe"}, "Chromium-based browser for chromedp"},
 	}
 	for _, bin := range requiredBinaries {

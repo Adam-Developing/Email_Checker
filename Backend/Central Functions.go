@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -647,6 +648,31 @@ func saveRemoteImage(src string, i int, attachmentsDir string) {
 // an image to JPG. This is the modern, robust method that avoids conflicts
 // with other system tools and handles a wide variety of formats.
 
+func resolveMagickBinary() string {
+	if wd, err := os.Getwd(); err == nil {
+		localExe := filepath.Join(wd, "magick.exe")
+		if _, err := os.Stat(localExe); err == nil {
+			return localExe
+		}
+		localBin := filepath.Join(wd, "magick")
+		if _, err := os.Stat(localBin); err == nil {
+			return localBin
+		}
+	}
+	candidates := []string{"magick", "magick.exe"}
+	if runtime.GOOS != "windows" {
+		// Linux distros with ImageMagick 6 expose 'convert' rather than 'magick'
+		// (never use 'convert' on Windows, where C:\Windows\System32\convert.exe is a disk utility).
+		candidates = append(candidates, "convert")
+	}
+	for _, name := range candidates {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return "magick"
+}
+
 func convertImageToJPG(inputPath string) error {
 	// Define the output path for the new JPG file.
 	dir := filepath.Dir(inputPath)
@@ -662,15 +688,7 @@ func convertImageToJPG(inputPath string) error {
 
 	fmt.Printf("Converting '%s' using ImageMagick...\n", inputPath)
 
-	wd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("failed to get working directory: %v", err)
-	}
-
-	// 2. Build absolute path to magick.exe
-	magickPath := filepath.Join(wd, "magick.exe")
-
-	// 3. Use the absolute path
+	magickPath := resolveMagickBinary()
 	cmd := exec.Command(magickPath, inputPath, newFilePath)
 
 	// Run the command and capture any output (including errors).
@@ -914,6 +932,10 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 	// STRATEGY B: Strict Typo & Lookalike Check (SLD Only)
 	// Requirement: Distance <= 1 (via Damerau-Levenshtein and Confusable Normalization) AND Input is NOT a dictionary word.
 
+	hasConfusableOrIDN := unicodeSLD != normalizedSLD ||
+		strings.HasPrefix(asciiInput, "xn--") ||
+		strings.Contains(asciiInput, ".xn--")
+
 	inputLen := utf8.RuneCountInString(unicodeSLD)
 	normLen := utf8.RuneCountInString(normalizedSLD)
 	minLen := inputLen - 1
@@ -957,18 +979,25 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 		}
 
 		if minDist == 0 {
-			// Immediate exact match on visual clone (e.g. paypa1, arnazon, g00gle)
-			var isDictionaryWord string
-			err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
-			if err == sql.ErrNoRows {
-				return 0, brand, nil
+			// Immediate exact match on visual clone / IDN homograph (e.g. paypa1, arnazon, g00gle, xn--pypal-4ve).
+			// Plain-ASCII identical SLDs on a different TLD (e.g. halal.sh vs halal.org.ua) are NOT visual clones.
+			if hasConfusableOrIDN {
+				var isDictionaryWord string
+				err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
+				if err == sql.ErrNoRows {
+					return 0, brand, nil
+				}
 			}
 		} else if minDist == 1 && candidateBrand == "" {
-			// Typo or transposition (e.g. amzaon)
-			var isDictionaryWord string
-			err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
-			if err == sql.ErrNoRows {
-				candidateBrand = brand
+			// Typo, confusable+typo, or adjacent transposition (e.g. amzaon, pyapal, microsft).
+			// Require length >= 6 for pure non-transposition ASCII edits so short <= 5-char words (e.g. halal)
+			// do not collide with unrelated 3-5 letter SLDs across the Wikidata SLD table.
+			if hasConfusableOrIDN || isAdjacentTransposition(unicodeSLD, brandUni) || inputLen >= 6 {
+				var isDictionaryWord string
+				err := db.QueryRow("SELECT word FROM allow_list WHERE word = ?", unicodeSLD).Scan(&isDictionaryWord)
+				if err == sql.ErrNoRows {
+					candidateBrand = brand
+				}
 			}
 		}
 	}
@@ -978,6 +1007,28 @@ func checkDomainReal(db *sql.DB, rawInput string) (int, string, error) {
 	}
 
 	return 2, asciiInput, nil
+}
+
+func isAdjacentTransposition(s1, s2 string) bool {
+	r1 := []rune(s1)
+	r2 := []rune(s2)
+	if len(r1) < 4 || len(r1) != len(r2) || s1 == s2 {
+		return false
+	}
+	for i := 0; i < len(r1)-1; i++ {
+		if r1[i] != r2[i] {
+			if r1[i] == r2[i+1] && r1[i+1] == r2[i] {
+				for j := i + 2; j < len(r1); j++ {
+					if r1[j] != r2[j] {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func whoTheyAre(initial bool, fileName string, sandboxDir string, Email EmailData, screenshotFileName string) (EmailAnalysis, error) {
@@ -1202,28 +1253,75 @@ func normalizeRealismAnalysis(analysis *EmailAnalysis) {
 }
 
 func verifyCompany(db *sql.DB, whoTheyAreResult EmailAnalysis, countryCode string, Email EmailData) (bool, error) {
-	/* ---- check DB ---- */
-	q, err := db.Query(`SELECT domain FROM websites WHERE item_label = ?`, whoTheyAreResult.OrganizationFound)
-	if err != nil {
-		return false, err
+	orgName := strings.TrimSpace(whoTheyAreResult.OrganizationName)
+	senderDomain := strings.TrimSpace(strings.ToLower(Email.Domain))
+	if orgName == "" || senderDomain == "" {
+		return false, nil
 	}
-	defer func(q *sql.Rows) {
-		err := q.Close()
-		if err != nil {
-			log.Fatal(err)
-			// TODO handle error gracefully
-		}
-	}(q)
-	for q.Next() {
-		var d string
-		_ = q.Scan(&d)
-		if d == Email.Domain {
-			return true, nil
+
+	orgCandidate := strings.ToLower(orgName)
+	orgCandidate = strings.TrimPrefix(orgCandidate, "https://")
+	orgCandidate = strings.TrimPrefix(orgCandidate, "http://")
+	orgCandidate = strings.TrimPrefix(orgCandidate, "www.")
+	orgCandidate = strings.TrimRight(orgCandidate, "/")
+	isSelfDomainBrand := false
+	if strings.Contains(orgCandidate, ".") && !strings.ContainsAny(orgCandidate, " \t\r\n") {
+		if orgCandidate == senderDomain {
+			isSelfDomainBrand = true
+		} else if etld, e := publicsuffix.EffectiveTLDPlusOne(orgCandidate); e == nil && strings.EqualFold(etld, senderDomain) {
+			isSelfDomainBrand = true
 		}
 	}
 
+	/* ---- check DB ---- */
+	if db != nil {
+		if isSelfDomainBrand {
+			var existing string
+			if err := db.QueryRow(`SELECT domain FROM websites WHERE domain = ? LIMIT 1`, senderDomain).Scan(&existing); err == nil {
+				return true, nil
+			}
+		}
+		q, err := db.Query(
+			`SELECT domain FROM websites WHERE item_label = ? COLLATE NOCASE OR (domain = ? AND item_label LIKE ? || ' %' COLLATE NOCASE)`,
+			orgName, senderDomain, orgName,
+		)
+		if err != nil {
+			return false, err
+		}
+		defer func(q *sql.Rows) {
+			if closeErr := q.Close(); closeErr != nil {
+				log.Printf("Error closing websites query rows: %v", closeErr)
+			}
+		}(q)
+		for q.Next() {
+			var d string
+			if scanErr := q.Scan(&d); scanErr != nil {
+				continue
+			}
+			d = strings.TrimSpace(strings.ToLower(d))
+			if d == senderDomain {
+				return true, nil
+			}
+			if etld, e := publicsuffix.EffectiveTLDPlusOne(d); e == nil && strings.EqualFold(etld, senderDomain) {
+				return true, nil
+			}
+		}
+	}
+
+	/* ---- Offline self-domain fallback when Google Search API credentials are not configured ---- */
+	if strings.TrimSpace(googleSearchAPIKey) == "" || strings.TrimSpace(googleSearchCX) == "" {
+		if isSelfDomainBrand {
+			return true, nil
+		}
+		return false, nil
+	}
+
 	/* ---- Google fallback ---- */
-	body, err := searchGoogle(whoTheyAreResult.OrganizationName+" "+Email.Domain, countryCode)
+	query := orgName + " " + senderDomain
+	if isSelfDomainBrand {
+		query = senderDomain
+	}
+	body, err := searchGoogle(query, countryCode)
 	if err != nil {
 		return false, err
 	}
@@ -1242,7 +1340,7 @@ func verifyCompany(db *sql.DB, whoTheyAreResult EmailAnalysis, countryCode strin
 		linkDomain = domain
 	}
 
-	return linkDomain == Email.Domain, nil
+	return strings.EqualFold(linkDomain, senderDomain), nil
 }
 
 type GeoIPResponse struct {
@@ -1251,11 +1349,16 @@ type GeoIPResponse struct {
 }
 
 func getCountryCodeFromIP(ip string) (string, error) {
-	if ip == "127.0.0.1" || ip == "::1" {
-		return "gb", nil // Default for local testing
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" || trimmed == "127.0.0.1" || trimmed == "::1" {
+		return "gb", nil
+	}
+	if parsed := net.ParseIP(trimmed); parsed == nil || parsed.IsLoopback() || parsed.IsPrivate() || parsed.IsLinkLocalUnicast() {
+		return "gb", nil
 	}
 
-	resp, err := http.Get("http://ip-api.com/json/" + ip + "?fields=status,countryCode")
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get("http://ip-api.com/json/" + trimmed + "?fields=status,countryCode")
 	if err != nil {
 		return "", err
 	}

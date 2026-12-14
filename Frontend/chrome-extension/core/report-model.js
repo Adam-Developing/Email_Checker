@@ -1126,7 +1126,7 @@ function buildChecks(f) {
                 const tReason = (tReal?.reason || "").trim();
                 const rReason = (rReal?.reason || "").trim();
 
-                let isSame;
+                let isSame = false;
                 if (tIsReal && rIsReal) {
                     isSame = true;
                 } else if (!tIsReal && !rIsReal) {
@@ -1280,14 +1280,19 @@ export function buildReport(results) {
     const theme = VERDICTS[verdict];
 
     // Build concise, clear summary
+    const stripVerdictPrefix = (text, prefixPattern) => {
+        const stripped = String(text || "").replace(prefixPattern, "").trim();
+        return stripped ? stripped.charAt(0).toUpperCase() + stripped.slice(1) : "";
+    };
+
     let sub;
     if (verdict === "safe") {
         sub = f.overallAssessment || (f.company && f.verified
             ? `Sender address matches official records for ${f.company}. Passed all security checks.`
             : "Passed security checks with no phishing or malware indicators detected.");
     } else if (verdict === "suspicious") {
-        if (f.overallAssessment) {
-            const cleanOverall = f.overallAssessment.replace(/^Suspicious:?\s*/i, "");
+        const cleanOverall = stripVerdictPrefix(f.overallAssessment, /^Suspicious\s*[,:\-–—.]+\s*/i);
+        if (cleanOverall) {
             sub = `Suspicious: ${cleanOverall}`;
         } else {
             const topFailed = checks.find((c) => !c.isGained && c.severity >= 50 && !c.couldNotRun && !c.isServerError);
@@ -1304,8 +1309,8 @@ export function buildReport(results) {
         } else if (f.maliciousCount > 0) {
             sub = "Dangerous email: contains links flagged as malicious or phishing.";
         } else if (f.overallAssessment) {
-            const cleanOverall = f.overallAssessment.replace(/^High risk:?\s*/i, "");
-            sub = `High risk: ${cleanOverall}`;
+            const cleanOverall = stripVerdictPrefix(f.overallAssessment, /^High\s*risk\s*[,:\-–—.]+\s*/i);
+            sub = cleanOverall ? `High risk: ${cleanOverall}` : "Strong signs of phishing or deception detected.";
         } else {
             const topFailed = checks.find((c) => !c.isGained && c.severity >= 70 && !c.couldNotRun && !c.isServerError);
             sub = topFailed
