@@ -177,46 +177,69 @@ func TestAnalyzeEmailSpoofing_Cases(t *testing.T) {
 	}
 }
 
-func TestAnalyzeEmailSpoofing_RealFiles(t *testing.T) {
-	figmaPath := filepath.Join("..", "TestEmails", "1759352794071851900_streamed.eml")
-	if _, err := os.Stat(figmaPath); err == nil {
-		env, _, email, err := parseEmail(figmaPath, t.TempDir())
-		if err == nil {
-			res := analyzeEmailSpoofing(env, email)
-			if res.Status != "Spoofed" {
-				t.Errorf("Expected Figma test email to be detected as Spoofed, got %s (msg: %s)", res.Status, res.Message)
-			}
-			if res.ScoreImpact != 0 {
-				t.Errorf("Expected Figma test email to have 0 score, got %d", res.ScoreImpact)
-			}
-		}
+func TestAnalyzeEmailSpoofing_SyntheticEMLParsing(t *testing.T) {
+	cases := []struct {
+		name           string
+		rawEML         string
+		expectedStatus string
+		expectedScore  int
+	}{
+		{
+			name: "Spoofed corporate domain (SPF and DKIM fail)",
+			rawEML: "From: Billing Team <billing@example-corp.com>\r\n" +
+				"To: victim@example.org\r\n" +
+				"Subject: Urgent Invoice\r\n" +
+				"Authentication-Results: mx.google.com; spf=fail (sender IP is 203.0.113.9) smtp.mailfrom=example-corp.com; dkim=fail\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n" +
+				"Please pay immediately.\r\n",
+			expectedStatus: "Spoofed",
+			expectedScore:  0,
+		},
+		{
+			name: "Spoofed retail brand (DMARC and CompAuth fail)",
+			rawEML: "From: Rewards <promo@retail-brand.example>\r\n" +
+				"To: victim@example.org\r\n" +
+				"Subject: You won a gift card\r\n" +
+				"Authentication-Results: spf=none smtp.mailfrom=retail-brand.example; dkim=none; dmarc=fail; compauth=fail reason=001\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n" +
+				"Claim your prize.\r\n",
+			expectedStatus: "Spoofed",
+			expectedScore:  0,
+		},
+		{
+			name: "Authentic university notification (SPF, DKIM, DMARC pass)",
+			rawEML: "From: Portal <noreply@university.example.edu>\r\n" +
+				"To: student@university.example.edu\r\n" +
+				"Subject: Assignment Posted\r\n" +
+				"Authentication-Results: mx.google.com; dkim=pass header.i=@university.example.edu; spf=pass smtp.mailfrom=university.example.edu; dmarc=pass\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n" +
+				"A new assignment has been posted.\r\n",
+			expectedStatus: "Authentic",
+			expectedScore:  20,
+		},
 	}
 
-	sheinPath := filepath.Join("..", "TestEmails", "Shein Scam.eml")
-	if _, err := os.Stat(sheinPath); err == nil {
-		env, _, email, err := parseEmail(sheinPath, t.TempDir())
-		if err == nil {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := t.TempDir()
+			emlPath := filepath.Join(sandbox, "message.eml")
+			if err := os.WriteFile(emlPath, []byte(tc.rawEML), 0644); err != nil {
+				t.Fatalf("write synthetic eml: %v", err)
+			}
+			env, _, email, err := parseEmail(emlPath, sandbox)
+			if err != nil {
+				t.Fatalf("parseEmail failed: %v", err)
+			}
 			res := analyzeEmailSpoofing(env, email)
-			if res.Status != "Spoofed" {
-				t.Errorf("Expected Shein scam to be detected as Spoofed, got %s (msg: %s)", res.Status, res.Message)
+			if res.Status != tc.expectedStatus {
+				t.Errorf("expected status %q, got %q (msg: %s)", tc.expectedStatus, res.Status, res.Message)
 			}
-			if res.ScoreImpact != 0 {
-				t.Errorf("Expected Shein scam to have 0 score, got %d", res.ScoreImpact)
+			if res.ScoreImpact != tc.expectedScore {
+				t.Errorf("expected score %d, got %d", tc.expectedScore, res.ScoreImpact)
 			}
-		}
-	}
-
-	moodlePath := filepath.Join("..", "TestEmails", "1758576436772684700_REAL WORLD TEST.eml")
-	if _, err := os.Stat(moodlePath); err == nil {
-		env, _, email, err := parseEmail(moodlePath, t.TempDir())
-		if err == nil {
-			res := analyzeEmailSpoofing(env, email)
-			if res.Status != "Authentic" {
-				t.Errorf("Expected Moodle email to be detected as Authentic, got %s (msg: %s)", res.Status, res.Message)
-			}
-			if res.ScoreImpact != 20 {
-				t.Errorf("Expected Moodle email to have 20 score, got %d", res.ScoreImpact)
-			}
-		}
+		})
 	}
 }

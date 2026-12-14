@@ -2002,12 +2002,14 @@ func isSharedHostingDomain(d string) bool {
 	return false
 }
 
+var vtAPIBaseURL = "https://www.virustotal.com/api/v3"
+
 func submitURLInBackground(u string) {
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		submitURL := "https://www.virustotal.com/api/v3/urls"
+		submitURL := vtAPIBaseURL + "/urls"
 		form := url.Values{}
 		form.Add("url", u)
 		body := strings.NewReader(form.Encode())
@@ -2052,7 +2054,7 @@ func checkDomainVTotal(ctx context.Context, domain string) (*Verdict, *DomainVTS
 	queryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	apiURL := fmt.Sprintf("https://www.virustotal.com/api/v3/domains/%s", url.PathEscape(cleanDomain))
+	apiURL := fmt.Sprintf("%s/domains/%s", vtAPIBaseURL, url.PathEscape(cleanDomain))
 	req, err := http.NewRequestWithContext(queryCtx, "GET", apiURL, nil)
 	if err != nil {
 		return nil, nil, 0, err
@@ -2161,7 +2163,7 @@ func checkURLsVTotal(ctx context.Context, u string, bypassCacheOpt ...bool) (*Ve
 	// Helper to submit a fresh scan to VT and poll for results (bounded by timeout)
 	submitAndPoll := func() (*Verdict, error) {
 		log.Printf("Submitting new scan to VirusTotal for %s...", u)
-		submitURL := "https://www.virustotal.com/api/v3/urls"
+		submitURL := vtAPIBaseURL + "/urls"
 		form := url.Values{}
 		form.Add("url", u)
 		body := strings.NewReader(form.Encode())
@@ -2198,7 +2200,7 @@ func checkURLsVTotal(ctx context.Context, u string, bypassCacheOpt ...bool) (*Ve
 		analysisID := submitData.Data.ID
 		log.Printf("Scan submitted. Polling Analysis ID: %s...", analysisID)
 
-		pollURL := fmt.Sprintf("https://www.virustotal.com/api/v3/analyses/%s", analysisID)
+		pollURL := fmt.Sprintf("%s/analyses/%s", vtAPIBaseURL, analysisID)
 		pollCtx, cancelPoll := context.WithTimeout(ctx, 10*time.Second)
 		defer cancelPoll()
 
@@ -2358,7 +2360,7 @@ func checkURLsVTotal(ctx context.Context, u string, bypassCacheOpt ...bool) (*Ve
 		queryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 
-		apiURL := fmt.Sprintf("https://www.virustotal.com/api/v3/urls/%s", targetEncoded)
+		apiURL := fmt.Sprintf("%s/urls/%s", vtAPIBaseURL, targetEncoded)
 		req, err := http.NewRequestWithContext(queryCtx, "GET", apiURL, nil)
 		if err != nil {
 			return nil, 0, err

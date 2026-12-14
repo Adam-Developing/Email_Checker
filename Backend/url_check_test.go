@@ -174,10 +174,16 @@ func TestConcurrentGetFinalURL(t *testing.T) {
 }
 
 func TestCheckDomainVTotalMock(t *testing.T) {
-	// Mock VirusTotal API server
+	var apiHits int
 	mockVT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "clean-company.com") {
-			resp := map[string]interface{}{
+		apiHits++
+		if r.Header.Get("x-apikey") != "test-vt-api-key" {
+			http.Error(w, "missing api key", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/domains/clean-company.com"):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"data": map[string]interface{}{
 					"attributes": map[string]interface{}{
 						"last_analysis_stats": map[string]int{
@@ -186,19 +192,13 @@ func TestCheckDomainVTotalMock(t *testing.T) {
 							"suspicious": 0,
 							"undetected": 20,
 						},
-						"categories": map[string]string{
-							"Vendor1": "business",
-						},
+						"categories": map[string]string{"Vendor1": "business"},
 						"reputation": 100,
 					},
 				},
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-			return
-		}
-
-		if strings.Contains(r.URL.Path, "phishing-site.com") {
-			resp := map[string]interface{}{
+			})
+		case strings.HasSuffix(r.URL.Path, "/domains/phishing-site.com"):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"data": map[string]interface{}{
 					"attributes": map[string]interface{}{
 						"last_analysis_stats": map[string]int{
@@ -207,101 +207,153 @@ func TestCheckDomainVTotalMock(t *testing.T) {
 							"suspicious": 2,
 							"undetected": 10,
 						},
-						"categories": map[string]string{
-							"Vendor1": "phishing",
-						},
+						"categories": map[string]string{"Vendor1": "phishing"},
 						"reputation": -50,
 					},
 				},
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-			return
+			})
+		default:
+			http.NotFound(w, r)
 		}
-
-		http.NotFound(w, r)
 	}))
 	defer mockVT.Close()
 
-	// Direct test of parsing and verdict calculation logic
-	cleanStats := DomainVTStats{
-		Harmless:   50,
-		Malicious:  0,
-		Suspicious: 0,
-		Undetected: 20,
+	origBase, origKey := vtAPIBaseURL, VTotalAPIKey
+	vtAPIBaseURL = mockVT.URL
+	VTotalAPIKey = "test-vt-api-key"
+	defer func() {
+		vtAPIBaseURL = origBase
+		VTotalAPIKey = origKey
+	}()
+
+	vtCacheMu.Lock()
+	delete(vtCache, "domain:clean-company.com")
+	delete(vtCache, "domain:phishing-site.com")
+	delete(vtCache, "domain:unknown-domain.example")
+	vtCacheMu.Unlock()
+
+	ctx := context.Background()
+
+	// 1. Real call to checkDomainVTotal for clean domain
+	vClean, statsClean, codeClean, err := checkDomainVTotal(ctx, "clean-company.com")
+	if err != nil || codeClean != http.StatusOK || vClean == nil || statsClean == nil {
+		t.Fatalf("clean domain failed: err=%v code=%d v=%v stats=%v", err, codeClean, vClean, statsClean)
 	}
-	if cleanStats.Harmless < 1 || cleanStats.Malicious > 0 || cleanStats.Suspicious > 0 {
-		t.Errorf("expected cleanStats to qualify as clean domain")
+	if vClean.FinalDecision || statsClean.Harmless != 50 || statsClean.Malicious != 0 {
+		t.Errorf("unexpected clean domain verdict/stats: %+v / %+v", vClean, statsClean)
 	}
 
-	phishStats := DomainVTStats{
-		Harmless:   0,
-		Malicious:  5,
-		Suspicious: 2,
-		Undetected: 10,
+	// 2. Second call must hit in-memory cache without making another HTTP request
+	hitsBefore := apiHits
+	_, _, _, err = checkDomainVTotal(ctx, "clean-company.com")
+	if err != nil || apiHits != hitsBefore {
+		t.Errorf("expected cached response without new HTTP hit (hits %d -> %d, err=%v)", hitsBefore, apiHits, err)
 	}
-	if phishStats.Malicious == 0 && phishStats.Suspicious == 0 {
-		t.Errorf("expected phishStats to be identified as malicious")
+
+	// 3. Real call to checkDomainVTotal for phishing domain
+	vPhish, statsPhish, codePhish, err := checkDomainVTotal(ctx, "phishing-site.com")
+	if err != nil || codePhish != http.StatusOK || vPhish == nil || statsPhish == nil {
+		t.Fatalf("phishing domain failed: err=%v code=%d", err, codePhish)
+	}
+	if !vPhish.FinalDecision || !vPhish.PlatformVerdict || vPhish.Score != 7 {
+		t.Errorf("expected phishing domain FinalDecision=true, Score=7; got %+v", vPhish)
+	}
+
+	// 4. 404 domain returns status 404 cleanly without error
+	vMissing, _, codeMissing, err := checkDomainVTotal(ctx, "unknown-domain.example")
+	if err != nil || codeMissing != http.StatusNotFound || vMissing != nil {
+		t.Errorf("expected 404 nil verdict for unknown domain, got code=%d v=%v err=%v", codeMissing, vMissing, err)
 	}
 }
 
 func TestVTBetaThreshold(t *testing.T) {
-	// Helper to calculate finalDecision mimicking Central Functions.go logic
-	evaluateVerdict := func(ctx context.Context, maliciousCount int, suspiciousCount int) bool {
-		score := maliciousCount + suspiciousCount
-		malicious := maliciousCount > 0
-		if IsVTBetaThresholdEnabled(ctx) {
-			return malicious || suspiciousCount >= 2
-		}
-		return malicious || score > 0
-	}
+	urlSingleSusp := "https://single-suspicious.example/page"
+	urlTwoSusp := "https://two-suspicious.example/page"
+	encSingle := "aHR0cHM6Ly9zaW5nbGUtc3VzcGljaW91cy5leGFtcGxlL3BhZ2U"
+	encTwo := "aHR0cHM6Ly90d28tc3VzcGljaW91cy5leGFtcGxlL3BhZ2U"
 
-	// 1. When Beta Threshold is OFF:
-	SetVTBetaThreshold(false)
+	mockVT := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/urls/"+encSingle):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"attributes": map[string]interface{}{
+						"last_analysis_stats": map[string]int{
+							"harmless":   65,
+							"malicious":  0,
+							"suspicious": 1,
+							"undetected": 15,
+						},
+						"last_analysis_results": map[string]interface{}{
+							"SingleEngine": map[string]string{"category": "suspicious"},
+						},
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/urls/"+encTwo):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"attributes": map[string]interface{}{
+						"last_analysis_stats": map[string]int{
+							"harmless":   60,
+							"malicious":  0,
+							"suspicious": 2,
+							"undetected": 15,
+						},
+						"last_analysis_results": map[string]interface{}{
+							"EngineA": map[string]string{"category": "suspicious"},
+							"EngineB": map[string]string{"category": "suspicious"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockVT.Close()
+
+	origBase, origKey := vtAPIBaseURL, VTotalAPIKey
+	vtAPIBaseURL = mockVT.URL
+	VTotalAPIKey = "test-vt-api-key"
+	defer func() {
+		vtAPIBaseURL = origBase
+		VTotalAPIKey = origKey
+		ResetVTBetaThreshold()
+	}()
+
 	bgCtx := context.Background()
 
-	if !evaluateVerdict(bgCtx, 0, 1) {
-		t.Errorf("expected 1 suspicious engine to be flagged when beta flag is OFF")
-	}
-	if evaluateVerdict(bgCtx, 0, 0) {
-		t.Errorf("expected 0 engines to be clean when beta flag is OFF")
-	}
-	if !evaluateVerdict(bgCtx, 1, 0) {
-		t.Errorf("expected 1 malicious engine to be flagged when beta flag is OFF")
-	}
-
-	// 2. When Beta Threshold is ON:
-	SetVTBetaThreshold(true)
-
-	if evaluateVerdict(bgCtx, 0, 1) {
-		t.Errorf("expected 1 suspicious engine to NOT be flagged when beta flag is ON")
-	}
-	if !evaluateVerdict(bgCtx, 0, 2) {
-		t.Errorf("expected 2 suspicious engines to be flagged when beta flag is ON")
-	}
-	if !evaluateVerdict(bgCtx, 0, 3) {
-		t.Errorf("expected 3 suspicious engines to be flagged when beta flag is ON")
-	}
-	if !evaluateVerdict(bgCtx, 1, 0) {
-		t.Errorf("expected 1 malicious engine to be flagged when beta flag is ON")
-	}
-
-	// 3. Context override:
-	// Global is ON, but request context specifies FALSE
-	overrideDisabledCtx := WithVTBetaThreshold(bgCtx, false)
-	if !evaluateVerdict(overrideDisabledCtx, 0, 1) {
-		t.Errorf("expected context override (false) to flag 1 suspicious engine")
-	}
-
-	// Global is OFF, but request context specifies TRUE
+	// 1. Beta Threshold OFF: 1 suspicious engine MUST flag FinalDecision=true in real checkURLsVTotal
 	SetVTBetaThreshold(false)
-	overrideEnabledCtx := WithVTBetaThreshold(bgCtx, true)
-	if evaluateVerdict(overrideEnabledCtx, 0, 1) {
-		t.Errorf("expected context override (true) to NOT flag 1 suspicious engine")
-	}
-	if !evaluateVerdict(overrideEnabledCtx, 0, 2) {
-		t.Errorf("expected context override (true) to flag 2 suspicious engines")
+	v1Off, err := checkURLsVTotal(bgCtx, urlSingleSusp, true)
+	if err != nil || v1Off == nil || !v1Off.FinalDecision {
+		t.Fatalf("expected 1 suspicious engine to flag when beta OFF; got v=%+v err=%v", v1Off, err)
 	}
 
-	// Reset state
-	ResetVTBetaThreshold()
+	// 2. Beta Threshold ON: 1 suspicious engine MUST NOT flag, while 2 suspicious engines MUST flag
+	SetVTBetaThreshold(true)
+	v1On, err := checkURLsVTotal(bgCtx, urlSingleSusp, true)
+	if err != nil || v1On == nil || v1On.FinalDecision {
+		t.Fatalf("expected 1 suspicious engine NOT to flag when beta ON; got v=%+v err=%v", v1On, err)
+	}
+	v2On, err := checkURLsVTotal(bgCtx, urlTwoSusp, true)
+	if err != nil || v2On == nil || !v2On.FinalDecision {
+		t.Fatalf("expected 2 suspicious engines to flag when beta ON; got v=%+v err=%v", v2On, err)
+	}
+
+	// 3. Per-request context override (global ON, request context FALSE -> 1 suspicious flags)
+	overrideFalseCtx := WithVTBetaThreshold(bgCtx, false)
+	vOverrideFalse, err := checkURLsVTotal(overrideFalseCtx, urlSingleSusp, true)
+	if err != nil || vOverrideFalse == nil || !vOverrideFalse.FinalDecision {
+		t.Errorf("expected context override (false) to flag 1 suspicious engine; got v=%+v err=%v", vOverrideFalse, err)
+	}
+
+	// 4. Per-request context override (global OFF, request context TRUE -> 1 suspicious ignored)
+	SetVTBetaThreshold(false)
+	overrideTrueCtx := WithVTBetaThreshold(bgCtx, true)
+	vOverrideTrue, err := checkURLsVTotal(overrideTrueCtx, urlSingleSusp, true)
+	if err != nil || vOverrideTrue == nil || vOverrideTrue.FinalDecision {
+		t.Errorf("expected context override (true) NOT to flag 1 suspicious engine; got v=%+v err=%v", vOverrideTrue, err)
+	}
 }

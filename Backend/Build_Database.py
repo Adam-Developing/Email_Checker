@@ -238,7 +238,8 @@ class DomainParser:
         try:
             import tldextract  # type: ignore
 
-            self._tld_extract = tldextract.TLDExtract()
+            # Use tldextract's bundled PSL snapshot directly in memory (zero network fetch or ~/.cache lock delay).
+            self._tld_extract = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
         except ImportError:
             logging.info("tldextract not installed; using stdlib Mozilla Public Suffix List parser.")
             self._stdlib_split = _build_stdlib_psl_extractor()

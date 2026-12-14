@@ -1,18 +1,9 @@
 package main
 
 import (
-	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
-
-func isRerunRequest(r *http.Request) bool {
-	return r.URL.Query().Get("rerun") == "true" ||
-		r.URL.Query().Get("forceRerun") == "true" ||
-		r.Header.Get("X-Force-Rerun") == "true" ||
-		strings.Contains(r.Header.Get("Cache-Control"), "no-cache")
-}
 
 func TestIsRerunRequest(t *testing.T) {
 	tests := []struct {

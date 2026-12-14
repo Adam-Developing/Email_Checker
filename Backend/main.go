@@ -444,6 +444,15 @@ func enableCORS(next http.Handler) http.Handler {
 	})
 }
 
+var companyDBPath = "wikidata_websites4.db"
+
+func isRerunRequest(r *http.Request) bool {
+	return r.URL.Query().Get("rerun") == "true" ||
+		r.URL.Query().Get("forceRerun") == "true" ||
+		r.Header.Get("X-Force-Rerun") == "true" ||
+		strings.Contains(r.Header.Get("Cache-Control"), "no-cache")
+}
+
 func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 	// 1. Set headers for SSE
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -553,10 +562,7 @@ func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 		"checkRenderedAnalysis": r.URL.Query().Get("checkRenderedAnalysis") != "false",
 	}
 
-	isRerun := r.URL.Query().Get("rerun") == "true" ||
-		r.URL.Query().Get("forceRerun") == "true" ||
-		r.Header.Get("X-Force-Rerun") == "true" ||
-		strings.Contains(r.Header.Get("Cache-Control"), "no-cache")
+	isRerun := isRerunRequest(r)
 
 	if isRerun {
 		log.Println("Rerun requested by client. Bypassing cached results.")
@@ -568,7 +574,7 @@ func streamEmailHandler(w http.ResponseWriter, r *http.Request) {
 		Payload:   map[string]interface{}{"maxScore": maxScore, "enabledChecks": enabledChecks},
 	}
 
-	db, err := sql.Open("sqlite", "wikidata_websites4.db")
+	db, err := sql.Open("sqlite", companyDBPath)
 	if err != nil {
 		log.Printf("Database connection failed: %v", err)
 		close(resultsChan)
@@ -676,8 +682,8 @@ func performDomainAnalysis(wg *sync.WaitGroup, ch chan<- CheckResult, db *sql.DB
 		// note: email.ola.godaddy.com intentionally removed from this free-mail list
 	}
 
-	// Special handling for appointment/booking notification domains
-	if domainInList(domain, appointmentDomains) {
+	// Special handling for appointment/booking notification domains (matches either root domain or sender subdomain)
+	if domainInList(domain, appointmentDomains) || domainInList(subdomain, appointmentDomains) {
 		result := DomainAnalysisResult{
 			Status:           "AppointmentNotification",
 			Message:          appointmentMessage,
