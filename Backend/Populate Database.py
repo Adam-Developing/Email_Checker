@@ -1,102 +1,66 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
 import sqlite3
-import urllib.request
-import ssl
-import tldextract
 
-# 1. Config
+from Build_Database import DomainParser, fetch_allow_list_words
+
 DB_FILE = "wikidata_websites4.db"
-WORDLIST_URL = "https://raw.githubusercontent.com/first20hours/google-10000-english/master/google-10000-english.txt"
-
-def populate_allow_list():
-    print(f"Connecting to {DB_FILE}...")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-
-    # 2. Ensure table exists
-    cursor.execute("""
-                   CREATE TABLE IF NOT EXISTS allow_list (
-                                                             word TEXT PRIMARY KEY
-                   )
-                   """)
-
-    # 3. Download the Dictionary
-    print("Downloading common English words...")
-    context = ssl._create_unverified_context()
-    with urllib.request.urlopen(WORDLIST_URL, context=context) as response:
-        content = response.read().decode('utf-8')
-
-    words = content.splitlines()
-    print(f"Fetched {len(words)} words.")
-
-    # 4. Filter and Insert
-    # We filter out very short words (<= 2 chars) to rely on exact brand matching for those.
-    count = 0
-    for word in words:
-        word = word.strip().lower()
-        if len(word) > 2:
-            try:
-                cursor.execute("INSERT OR IGNORE INTO allow_list (word) VALUES (?)", (word,))
-                count += 1
-            except sqlite3.Error as e:
-                print(f"Error inserting {word}: {e}")
-
-    conn.commit()
-    conn.close()
-    print(f"Success! Added {count} safe words to the 'allow_list'.")
 
 
-def sync_protected_brands():
-    print(f"Connecting to {DB_FILE}...")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
+def populate_allow_list(db_path: Path) -> None:
+    print(f"Connecting to {db_path}...")
+    words = fetch_allow_list_words()
+    print(f"Fetched {len(words):,} allow_list words.")
 
-    # 1. Ensure the table exists
-    cursor.execute("""
-                   CREATE TABLE IF NOT EXISTS protected_brands (
-                                                                   sld TEXT PRIMARY KEY,
-                                                                   sensitivity INTEGER DEFAULT 2
-                   )
-                   """)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("CREATE TABLE IF NOT EXISTS allow_list (word TEXT PRIMARY KEY)")
+        with conn:
+            conn.executemany("INSERT OR IGNORE INTO allow_list (word) VALUES (?)", words)
+        conn.execute("PRAGMA journal_mode = DELETE;")
 
-    # 2. Fetch all raw domains
-    print("Fetching existing domains...")
-    cursor.execute("SELECT domain FROM websites")
-    rows = cursor.fetchall() # Fetches all rows as a list of tuples
+    print(f"Success! Ensured {len(words):,} safe words in 'allow_list'.")
 
-    # Use a set to handle duplicates in memory before hitting the DB
-    unique_slds = set()
 
-    print(f"Processing {len(rows)} domains...")
+def sync_protected_brands(db_path: Path) -> None:
+    print(f"Connecting to {db_path}...")
+    parser = DomainParser()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS protected_brands (
+                sld TEXT PRIMARY KEY,
+                sensitivity INTEGER DEFAULT 2
+            )
+            """
+        )
 
-    # 3. Extract SLD Smartly
-    for row in rows:
-        raw_domain = row[0]
-        if not raw_domain:
-            continue
+        print("Fetching distinct domains...")
+        rows = conn.execute("SELECT DISTINCT domain FROM websites WHERE domain IS NOT NULL AND domain <> ''").fetchall()
+        print(f"Processing {len(rows):,} distinct domains...")
 
-        # tldextract handles the "publicsuffix" logic automatically.
-        # e.g., 'bbc.co.uk' -> extracted.domain == 'bbc'
-        # e.g., 'google.com' -> extracted.domain == 'google'
-        extracted = tldextract.extract(raw_domain)
-        sld = extracted.domain
+        unique_slds = set()
+        for (raw_domain,) in rows:
+            _, _, sld = parser.parse_url(raw_domain)
+            if sld and len(sld) > 3:
+                unique_slds.add((sld,))
 
-        # 4. Filter: Skip tiny common acronyms to reduce noise (Logic from Go code)
-        if sld and len(sld) > 3:
-            unique_slds.add((sld,))
+        print(f"Inserting {len(unique_slds):,} unique brands into protected_brands...")
+        with conn:
+            conn.executemany("INSERT OR IGNORE INTO protected_brands (sld) VALUES (?)", list(unique_slds))
+        conn.execute("PRAGMA journal_mode = DELETE;")
+    print("Sync complete.")
 
-    # 5. Bulk Insert into Optimised Index
-    print(f"Inserting {len(unique_slds)} unique brands into protected_brands...")
-
-    try:
-        cursor.executemany("INSERT OR IGNORE INTO protected_brands (sld) VALUES (?)", list(unique_slds))
-        conn.commit()
-        print("Sync complete.")
-    except sqlite3.Error as e:
-        print(f"Database error: {e}")
-        conn.rollback()
-    finally:
-        conn.close()
 
 if __name__ == "__main__":
-    populate_allow_list()
-    sync_protected_brands()
+    ap = argparse.ArgumentParser(description="Populate allow_list and protected_brands tables")
+    ap.add_argument("db", nargs="?", default=DB_FILE)
+    args = ap.parse_args()
+    target = Path(args.db).expanduser()
+    populate_allow_list(target)
+    sync_protected_brands(target)

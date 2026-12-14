@@ -242,23 +242,112 @@ func domainInList(domain string, list []string) bool {
 	return false
 }
 
+const sqliteMagicHeader = "SQLite format 3\x00"
+
+func isGitLFSPointer(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	var buf [64]byte
+	n, _ := io.ReadFull(f, buf[:])
+	return strings.HasPrefix(string(buf[:n]), "version https://git-lfs.github.com/spec/")
+}
+
+func isValidSQLiteDatabase(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() < 4096 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	var header [16]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return false
+	}
+	return string(header[:]) == sqliteMagicHeader
+}
+
+func findWorkingPython3() (string, []string, error) {
+	candidates := []struct {
+		bin  string
+		args []string
+	}{
+		{"python3", nil},
+		{"python", nil},
+		{"py", []string{"-3"}},
+	}
+	for _, c := range candidates {
+		if _, err := exec.LookPath(c.bin); err != nil {
+			continue
+		}
+		probeArgs := append([]string{}, c.args...)
+		probeArgs = append(probeArgs, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)")
+		if err := exec.Command(c.bin, probeArgs...).Run(); err == nil {
+			return c.bin, c.args, nil
+		}
+	}
+	return "", nil, fmt.Errorf("Python 3.8+ was not found in PATH")
+}
+
+func ensureCompanyDatabase(dbPath string) error {
+	if isValidSQLiteDatabase(dbPath) {
+		return nil
+	}
+
+	if isGitLFSPointer(dbPath) {
+		log.Printf("%s is a 134-byte Git LFS pointer (likely from a GitHub ZIP download). Automatically building full SQLite database via Build_Database.py...", dbPath)
+	} else if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		log.Printf("%s is missing. Automatically building full SQLite database via Build_Database.py...", dbPath)
+	} else {
+		log.Printf("%s is not a valid SQLite database. Automatically rebuilding via Build_Database.py...", dbPath)
+	}
+
+	scriptPath := "Build_Database.py"
+	if _, err := os.Stat(scriptPath); err != nil {
+		if exePath, exeErr := os.Executable(); exeErr == nil {
+			alt := filepath.Join(filepath.Dir(exePath), "Build_Database.py")
+			if _, altErr := os.Stat(alt); altErr == nil {
+				scriptPath = alt
+			}
+		}
+	}
+	if _, err := os.Stat(scriptPath); err != nil {
+		return fmt.Errorf("%s is missing or a Git LFS pointer, and %s could not be found to regenerate it (run 'git lfs pull' or place %s in Backend/)", dbPath, scriptPath, dbPath)
+	}
+
+	pyBin, pyBaseArgs, err := findWorkingPython3()
+	if err != nil {
+		return fmt.Errorf("%s needs to be generated (missing or Git LFS pointer), but %v — install Python 3 and run 'python Build_Database.py', or run 'git lfs pull'", dbPath, err)
+	}
+
+	cmdArgs := append([]string{}, pyBaseArgs...)
+	cmdArgs = append(cmdArgs, "-B", scriptPath, dbPath)
+	cmd := exec.Command(pyBin, cmdArgs...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("automatic database generation via %s failed: %w", scriptPath, err)
+	}
+	if !isValidSQLiteDatabase(dbPath) {
+		return fmt.Errorf("%s finished, but %s is still not a valid SQLite database", scriptPath, dbPath)
+	}
+	return nil
+}
+
 func verifyStartupRequirements() error {
 	var issues []string
 
-	requiredFiles := []struct {
-		path string
-		desc string
-	}{
-		{"wikidata_websites4.db", "primary company/domain database"},
-	}
-	for _, file := range requiredFiles {
-		if _, err := os.Stat(file.path); err != nil {
-			if os.IsNotExist(err) {
-				issues = append(issues, fmt.Sprintf("missing %s (%s)", file.path, file.desc))
-			} else {
-				issues = append(issues, fmt.Sprintf("cannot access %s: %v", file.path, err))
-			}
-		}
+	if err := ensureCompanyDatabase("wikidata_websites4.db"); err != nil {
+		issues = append(issues, err.Error())
+	} else if !isValidSQLiteDatabase("wikidata_websites4.db") {
+		issues = append(issues, "wikidata_websites4.db is missing or invalid (primary company/domain database)")
 	}
 
 	requiredEnv := []struct {

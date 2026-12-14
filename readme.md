@@ -42,7 +42,12 @@ go run .                    # starts on port 8080
 
 Optionally set `AI_MODEL` in `.env` to override the Gemini model (defaults to `gemini-2.5-flash-lite`).
 
-A pre-built `wikidata_websites4.db` is included. To regenerate it: `pip install -r requirements.txt` then run `Get Companies.py` and `Convert Database.py`.
+A pre-built `wikidata_websites4.db` is tracked via **Git LFS**. If you download the repository as a GitHub ZIP (which leaves a 134-byte LFS pointer instead of the database) or delete the file, `go run .` automatically detects this on startup and builds the full indexed database in ~15 seconds via `Build_Database.py` (requires Python 3.8+). To regenerate it manually at any time:
+
+```bash
+cd Backend
+python Build_Database.py
+```
 
 ### Chrome Extension
 
