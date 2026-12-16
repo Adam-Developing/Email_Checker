@@ -341,7 +341,7 @@ function buildChecks(f) {
         } else if (contentHasError) {
             checks.push({
                 key: "companyIdentified",
-                title: "Organization Identified",
+                title: "Organization Check Failed",
                 points: MAX.companyIdentified,
                 lost: 0,
                 max: MAX.companyIdentified,
@@ -442,7 +442,7 @@ function buildChecks(f) {
         } else if (isDomainError) {
             checks.push({
                 key: "domainImpersonation",
-                title: "No Brand Impersonation",
+                title: "Domain Check Failed",
                 points: MAX.domain,
                 lost: 0,
                 max: MAX.domain,
@@ -623,7 +623,7 @@ function buildChecks(f) {
         } else if (isSpoofServerError) {
             checks.push({
                 key: "emailSpoofing",
-                title: "No spoofing detected",
+                title: "Email Spoofing Check Failed",
                 points: MAX.emailSpoofing,
                 lost: 0,
                 max: MAX.emailSpoofing,
@@ -799,7 +799,7 @@ function buildChecks(f) {
         } else if (isUrlServerError && f.maliciousCount === 0) {
             checks.push({
                 key: "urls",
-                title: "Safe Links",
+                title: "Link Check Failed",
                 points: MAX.urls,
                 lost: 0,
                 max: MAX.urls,
@@ -890,7 +890,7 @@ function buildChecks(f) {
         } else if (isAttServerError && !f.attachmentFound) {
             checks.push({
                 key: "attachments",
-                title: "Safe Attachments",
+                title: "Attachment Check Failed",
                 points: MAX.attachments,
                 lost: 0,
                 max: MAX.attachments,
@@ -973,7 +973,7 @@ function buildChecks(f) {
         } else if (contentHasError) {
             checks.push({
                 key: "companyVerified",
-                title: "Sender Address Verified",
+                title: "Sender Address Check Failed",
                 points: MAX.companyVerified,
                 lost: 0,
                 max: MAX.companyVerified,
@@ -1102,7 +1102,7 @@ function buildChecks(f) {
         } else if (contentHasError) {
             checks.push({
                 key: "realism",
-                title: "Legitimate Tone & Content",
+                title: "Tone & Content Check Failed",
                 points: MAX.realism,
                 lost: 0,
                 max: MAX.realism,
